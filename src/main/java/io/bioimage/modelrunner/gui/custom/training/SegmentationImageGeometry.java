@@ -64,6 +64,14 @@ final class SegmentationImageGeometry {
 
     int spatialDepth() { return depth; }
 
+    int width() {
+        return width;
+    }
+
+    int height() {
+        return height;
+    }
+
     private static SegmentationImageGeometry read(File file, SegmentationImageGeometry guide, boolean mask) throws IOException {
         if (NpyImageFile.isNpy(file)) {
             try (NpyImageFile array = new NpyImageFile(file)) {

@@ -236,6 +236,11 @@ class DatasetStore:
             raise MemoryError('Decoding %s requires too much memory. Export it as a tiled or uncompressed TIFF.' % path)
 
     def raw(self, source, mask):
+        if mask and Path(source.mask).suffix.lower() == ".jroi":
+            from jdll_roi import open_index
+
+            index = open_index(source.mask)
+            return RegionArray(index.shape, np.int32, index.read)
         key = (str(source.mask if mask else source.image), mask)
         with self.lock:
             if key in self.cache:
@@ -294,7 +299,25 @@ class DatasetStore:
                                  in zip(saved['ids'], saved['counts'], saved['low'], saved['high'])},
                                  foreground=saved['foreground'])
             else:
-                value = mask_statistics(source.raw(True), self.check)
+                if Path(source.mask).suffix.lower() == ".jroi":
+                    from jdll_roi import open_index
+
+                    index = open_index(source.mask)
+                    index.check_exclusive()
+                    analysis = index.statistics(getattr(source, "bounds", ()))
+                    value = dict(
+                        objects={
+                            k: (
+                                v.count,
+                                np.array([a for a, b in v.bounds]),
+                                np.array([b for a, b in v.bounds]),
+                            )
+                            for k, v in analysis.objects.items()
+                        },
+                        foreground=analysis.foreground_indices,
+                    )
+                else:
+                    value = mask_statistics(source.raw(True), self.check)
                 objects = value['objects']
                 np.savez(path, ids=list(objects), counts=[v[0] for v in objects.values()],
                          low=[v[1] for v in objects.values()], high=[v[2] for v in objects.values()],
@@ -325,6 +348,13 @@ class DatasetStore:
                              'at this patch size. Supply another image/volume or use a smaller preset.')
         mask = source.raw(True)
         for axis in sorted(eligible, key=lambda i: source.shape[i] / patch[i], reverse=True):
+            if Path(source.mask).suffix.lower() == ".jroi":
+                from jdll_roi import open_index
+
+                left, right = open_index(source.mask).holdout((), patch, fraction)
+                axis = next(i for i, (a, b) in enumerate(left) if b != source.shape[i])
+                cut = left[axis][1]
+                break
             length, size = source.shape[axis], patch[axis]
             occupied = np.flatnonzero(np.any(mask, axis=tuple(i for i in range(mask.ndim) if i != axis)))
             if occupied.size < 2:
@@ -547,6 +577,10 @@ def fingerprint(images, labels):
         if isinstance(label, LazyArray):
             item['region'] = getattr(label.source, 'bounds', None)
             for key, path in [('image', label.source.image), ('mask', label.source.mask)]:
+                if path.suffix.lower() == ".jroi":
+                    from jdll_roi import annotation_source
+
+                    path=annotation_source(path)
                 info = path.stat()
                 item[key] = [str(path.resolve()), info.st_size, info.st_mtime_ns]
         else:

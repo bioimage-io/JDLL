@@ -18,6 +18,11 @@ public final class TrainingSplit {
     private File spatialSource;
     private boolean reuseSpatial;
     public File spatialSource() { return spatialSource; }
+
+    Path annotationCache() {
+        return output.resolve(".annotation_cache");
+    }
+
     public TrainingSplit(File root, File output, String base, Consumer<String> log) {
         this.root = root.toPath().toAbsolutePath().normalize();
         this.output = output.toPath().toAbsolutePath();
@@ -57,11 +62,11 @@ public final class TrainingSplit {
         if (automatic && old.has("spatial")) spatial = old.getAsJsonArray("spatial");
         Map<List<String>, String> known = new HashMap<>();
         for (String group : Arrays.asList("train", "val")) if (old.has(group)) {
-            for (JsonElement source : old.getAsJsonArray(group)) {
-                JsonArray pair = source.getAsJsonArray();
-                known.put(Arrays.asList(pair.get(0).getAsString(), pair.get(1).getAsString()), group);
+                for (JsonElement source : old.getAsJsonArray(group)) {
+                    JsonArray pair = source.getAsJsonArray();
+                    known.put(Arrays.asList(pair.get(0).getAsString(), pair.get(1).getAsString()), group);
+                }
             }
-        }
         Function<T, List<String>> key = item -> Arrays.asList(name(image.apply(item)), name(label.apply(item)));
         if (spatial.size() > 0 && train.stream().noneMatch(p -> previouslySpatial(image.apply(p)) && positive.test(p)))
             spatial = new JsonArray();
@@ -234,9 +239,9 @@ public final class TrainingSplit {
     private static byte[] fileDigest(File file, byte[] buffer) throws NoSuchAlgorithmException, IOException {
         MessageDigest content = MessageDigest.getInstance("SHA-256");
         if (file != null && file.isFile()) try (InputStream in = Files.newInputStream(file.toPath())) {
-            int n;
-            while ((n = in.read(buffer)) != -1) content.update(buffer, 0, n);
-        }
+                int n;
+                while ((n = in.read(buffer)) != -1) content.update(buffer, 0, n);
+            }
         return content.digest();
     }
 

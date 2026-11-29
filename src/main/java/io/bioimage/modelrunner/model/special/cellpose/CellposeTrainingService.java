@@ -81,7 +81,6 @@ public final class CellposeTrainingService {
         String base = request.baseModel;
         int[] channels = request.channels();
         if (log != null) log.accept("Checking image/mask pairs in " + request.dataset);
-        Map<String, java.util.List<java.util.List<String>>> sources = SegmentationDatasetPreparer.discoverSourcePairs(request.dataset);
         try (PixiEnvironmentManager.Operation operation = PixiEnvironmentManager.beginOperation();
              ValidationRequests control = new ValidationRequests()) {
             requests = control;
@@ -112,7 +111,10 @@ public final class CellposeTrainingService {
                 Map<String,Object> inputs = new LinkedHashMap<>();
                 inputs.put("config", config);
                 inputs.put("output_dir", directory.getAbsolutePath());
-                inputs.put("sources", sources);
+                inputs.put(
+                        "sources",
+                        SegmentationDatasetPreparer.discoverSourcePairs(
+                                request.dataset, directory.toPath().resolve(".annotation_cache")));
                 inputs.put("request_dir", control.getDirectory());
                 Task active = service.task("task.outputs['weights'] = jdll_cellpose_training.train_model(config, output_dir, task, sources, request_dir)", inputs);
                 active.listen(event -> {

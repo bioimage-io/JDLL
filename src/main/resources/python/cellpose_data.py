@@ -18,6 +18,14 @@ from jdll_training_continuation import atomic_json, read_json, validation_signat
 
 def single_holdout(pair, reader):
     """Choose a spatial split near 80/20 with foreground on both sides and no cut object."""
+    if pair.mask.suffix.lower() == ".jroi":
+        from jdll_roi import open_index
+
+        index = open_index(pair.mask)
+        left, right = index.holdout(
+            pair.region, (1, 2, 2) if len(index.shape) == 3 else (2, 2)
+        )
+        return [replace(pair,region=left)], [replace(pair,region=right)]
     mask = load_domain_mask(pair, reader=reader, raw=True)
     for axis in sorted(range(mask.ndim), key=lambda i: -mask.shape[i]):
         view = np.moveaxis(mask, axis, 0)
@@ -58,6 +66,10 @@ def source_splits(root, reader, notify, check, sources, run=None):
         seen_images, seen_masks = set(), set()
         for pair in pairs:
             check()
+            if pair.mask.suffix.lower() == ".jroi":
+                from jdll_roi import open_index
+
+                open_index(pair.mask).check_exclusive()
             notify("Checking " + pair.image.name)
             verified, _ = inspect_pair(pair, reader=reader)
             mid = source_identity(pair.mask)
@@ -72,7 +84,9 @@ def source_splits(root, reader, notify, check, sources, run=None):
     if run and run.parent and not splits.explicit_val and not previous:
         notify("No saved automatic split. Rebuilding validation from the current dataset.")
     def identity(pair):
-        return (pair.image.relative_to(root).as_posix(), pair.mask.relative_to(root).as_posix())
+        from jdll_roi import annotation_source
+
+        return (pair.image.relative_to(root).as_posix(), annotation_source(pair.mask).relative_to(root).as_posix())
     def positive(pair):
         if pair.region:
             return bool(load_domain_mask(pair, reader=reader, raw=True).any())
@@ -202,7 +216,13 @@ def prepare_dataset(root, work, channels, notify, check, sources=None, check_spa
                     if split == "train" and not plane.any():
                         skipped += 1
                         continue
-                    labels = label(plane, connectivity=1, background=0).astype(np.int32)
+                    if pair.mask.suffix.lower() == ".jroi":
+                        # A multipart ROI is one instance. Native flows need consecutive IDs per plane.
+                        present = np.bincount(plane.ravel()) > 0
+                        present[0] = False
+                        labels = np.cumsum(present, dtype=np.int32)[plane]
+                    else:
+                        labels = label(plane, connectivity=1, background=0).astype(np.int32)
                     count = int(labels.max())
                     if count >= 2**24:
                         raise ValueError(f"Too many instances for native float32 flow labels: {pair.mask}")
@@ -220,8 +240,9 @@ def prepare_dataset(root, work, channels, notify, check, sources=None, check_spa
                     # Full instance geometry is still available here, before Cellpose samples crops.
                     flows = dynamics.labels_to_flows([labels], device=torch.device("cpu"))[0]
                     tifffile.imwrite(flow_path, flows, photometric="minisblack")
+                    from jdll_roi import annotation_source
                     records[split].append(dict(image=image_path, flow=flow_path, source=str(pair.image),
-                                               mask=str(pair.mask), plane=z, region=pair.region, instances=count))
+                                               mask=str(annotation_source(pair.mask)), plane=z, region=pair.region, instances=count))
                 notify(f"Prepared {pair.image.name} ({split})")
             if skipped:
                 notify(f"Skipped {skipped} empty training planes")

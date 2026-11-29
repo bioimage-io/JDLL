@@ -19,6 +19,11 @@
  */
 package io.bioimage.modelrunner.gui.custom.yolo;
 
+import io.bioimage.modelrunner.gui.custom.training.RoiAnnotations;
+import io.bioimage.modelrunner.gui.custom.training.SegmentationDatasetPreparer;
+import io.bioimage.modelrunner.gui.custom.training.SegmentationDatasetPreparer.AnnotationSource;
+import io.bioimage.modelrunner.gui.custom.training.TrainingAnnotations;
+
 import java.util.Arrays;
 import io.bioimage.modelrunner.gui.custom.training.TrainingSplit;
 import java.awt.Rectangle;
@@ -140,6 +145,10 @@ final class YoloDatasetPreparer {
         log(logConsumer, "Analyzing dataset at: " + input.getAbsolutePath());
 
         File yaml = input.isFile() && isYaml(input) ? input : findDatasetYaml(input);
+        YoloDatasetPreparationResult annotated =
+                prepareAnnotations(
+                        input, yaml, modelName, modelsDir, imageSize, assignment, logConsumer);
+        if (annotated != null) return annotated;
         if (yaml != null) {
             YamlDataset dataset = readYamlDataset(yaml);
             if (assignment != null && (dataset.hasTrainOnly() || dataset.hasTrainAndVal())) {
@@ -248,6 +257,257 @@ final class YoloDatasetPreparer {
                 + input.getAbsolutePath());
     }
 
+    private static final class AnnotatedDetection {
+        final File image, source;
+        final TrainingAnnotations.Match match;
+        final MaskSample nativeSample;
+
+        AnnotatedDetection(
+                File image, File source, TrainingAnnotations.Match match, MaskSample nativeSample) {
+            this.image = image;
+            this.source = source;
+            this.match = match;
+            this.nativeSample = nativeSample;
+        }
+    }
+
+    private static List<AnnotationSource> yamlAnnotationSources(File root, Object value)
+            throws IOException {
+        List<AnnotationSource> items = new ArrayList<>();
+        if (value instanceof List<?>) {
+            for (Object entry : (List<?>) value) items.addAll(yamlAnnotationSources(root, entry));
+            return items;
+        }
+        File path = resolvePath(root, value == null ? null : value.toString());
+        if (path == null || !path.exists()) return items;
+        if (path.isFile()) {
+            for (String line : Files.readAllLines(path.toPath(), StandardCharsets.UTF_8)) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                File image = resolvePath(path.getParentFile(), line);
+                if (image != null && image.isFile()) {
+                    File label = labelForImagePath(image);
+                    items.add(
+                            new AnnotationSource(
+                                    image,
+                                    label == null ? image.getParentFile() : label.getParentFile(),
+                                    null));
+                }
+            }
+        } else {
+            SplitLayout split = inferSplitLayout(path);
+            File images =
+                    split != null
+                            ? split.imageRoot
+                            : new File(path, "images").isDirectory()
+                                    ? new File(path, "images")
+                                    : path;
+            File labels =
+                    split != null
+                            ? split.labelRoot
+                            : replacePathSegment(images, "images", "labels");
+            for (File image : collectImages(images)) {
+                File directory = labels == null ? null : new File(labels,
+                        images.toPath().relativize(image.getParentFile().toPath()).toString());
+                items.add(new AnnotationSource(image, directory, null));
+            }
+        }
+        return items;
+    }
+
+    private static List<String> annotationClassNames(Object value, File yaml) throws IOException {
+        List<String> names = new ArrayList<>();
+        if (value == null) return names;
+        if (value instanceof List<?>) {
+            for (Object name : (List<?>) value) names.add(String.valueOf(name));
+        } else if (value instanceof Map<?, ?>) {
+            Map<?, ?> map = (Map<?, ?>) value;
+            for (int id = 0; id < map.size(); id++) {
+                Object name = map.get(id);
+                if (name == null) name = map.get(String.valueOf(id));
+                if (name == null) throw new IOException("Missing YOLO class " + id + " in " + yaml);
+                names.add(name.toString());
+            }
+        } else throw new IOException("Expected a YOLO class list or ID-to-name mapping in " + yaml);
+        return names;
+    }
+
+    private static int detectionClass(RoiAnnotations.Region roi, List<String> names) {
+        if (roi.classId != null) return roi.classId;
+        if (names.size() == 1) return 0;
+        for (int i = 0; i < names.size(); i++)
+            if (names.get(i).equalsIgnoreCase(roi.name)) return i;
+        // A display name can identify a single object. Only a declared class name gives it a class.
+        int generic = names.indexOf(DEFAULT_CLASS_NAME);
+        if (generic >= 0) return generic;
+        names.add(DEFAULT_CLASS_NAME);
+        return names.size() - 1;
+    }
+
+    private static YoloDatasetPreparationResult prepareAnnotations(
+            File input,
+            File yaml,
+            String model,
+            String modelsDir,
+            int size,
+            TrainingSplit split,
+            Consumer<String> log)
+            throws IOException {
+        Map<String, List<AnnotationSource>> groups;
+        List<String> names = new ArrayList<>();
+        Object yamlNames = null;
+        if (yaml == null) {
+            if (!input.isDirectory()) return null;
+            groups = SegmentationDatasetPreparer.detectionSources(input);
+        } else {
+            Object document;
+            try (BufferedReader reader = Files.newBufferedReader(yaml.toPath(), StandardCharsets.UTF_8)) {
+                document = new org.yaml.snakeyaml.Yaml(new org.yaml.snakeyaml.constructor.SafeConstructor(
+                        new org.yaml.snakeyaml.LoaderOptions())).load(reader);
+            }
+            if (!(document instanceof Map<?, ?>)) throw new IOException("Expected a YOLO dataset mapping in " + yaml);
+            Map<?, ?> keys = (Map<?, ?>) document;
+            File root = yaml.getParentFile(), specified = resolvePath(root, java.util.Objects.toString(keys.get("path"), null));
+            if (specified != null && specified.isDirectory()) root = specified;
+            groups = new LinkedHashMap<>();
+            groups.put("train", yamlAnnotationSources(root, keys.get("train")));
+            groups.put(
+                    "val",
+                    yamlAnnotationSources(root, keys.containsKey("val") ? keys.get("val") : keys.get("validation")));
+            yamlNames = keys.get("names");
+        }
+        Map<File, List<File>> directories = new HashMap<>();
+        Map<File, Map<File, File>> rasters = new HashMap<>();
+        boolean hasSidecars = false;
+        for (List<AnnotationSource> group : groups.values()) for (AnnotationSource p : group) {
+            List<File> dirs = directories.computeIfAbsent(p.image.getParentFile(),
+                    folder -> SegmentationDatasetPreparer.annotationDirectories(folder, p.annotationDirectory));
+            if (!hasSidecars && TrainingAnnotations.hasCandidateInDirectories(p.image, dirs)) hasSidecars = true;
+        }
+        if (!hasSidecars) return null;
+        if (yaml != null) names.addAll(annotationClassNames(yamlNames, yaml));
+        Map<String, List<AnnotatedDetection>> sources = new LinkedHashMap<>();
+        int maxId = -1;
+        // Numeric IDs share the vocabulary of the existing YOLO labels.
+        for (Map.Entry<String, List<AnnotationSource>> group : groups.entrySet()) {
+            List<AnnotatedDetection> found = new ArrayList<>();
+            sources.put(group.getKey(), found);
+            for (AnnotationSource p : group.getValue()) {
+                File image = p.image, nativeFile = null;
+                File raster = p.raster;
+                List<File> dirs = directories.get(image.getParentFile());
+                List<File> candidates =
+                        new ArrayList<>(
+                                TrainingAnnotations.sameStem(image, p.annotationDirectory, ".txt"));
+                File parallel = labelForImagePath(image);
+                if (parallel != null) candidates.add(parallel);
+                for (File f : candidates)
+                    if (f.isFile()) {
+                        nativeFile = f;
+                        break;
+                    }
+                if (yaml != null && nativeFile == null) {
+                    File folder = image.getParentFile();
+                    if (!rasters.containsKey(folder))
+                        rasters.put(folder, SegmentationDatasetPreparer.pairedRasterMasks(folder, dirs));
+                    raster = rasters.get(folder).get(image);
+                }
+                TrainingAnnotations.Match match =
+                        TrainingAnnotations.resolveInDirectories(image, dirs, nativeFile != null || raster != null, true);
+                if (match != null) {
+                    if (match.annotations.depth != 1)
+                        throw new IOException("Detection training requires a 2D image: " + image);
+                    for (RoiAnnotations.Region r : match.annotations.eligible(true)) {
+                        if (r.classId != null) {
+                            if (r.classId < 0 || r.classId > 65535)
+                                throw new IOException(
+                                        "Invalid detection class "
+                                                + r.classId
+                                                + " in "
+                                                + match.file);
+                            maxId = Math.max(maxId, r.classId);
+                        }
+                    }
+                    found.add(new AnnotatedDetection(image, match.file, match, null));
+                } else {
+                    MaskSample existing = null;
+                    if (nativeFile != null) {
+                        ImageSize geometry = readImageSize(image);
+                        if (geometry == null)
+                            throw new IOException("Unreadable detection image " + image);
+                        existing =
+                                new MaskSample(
+                                        image,
+                                        nativeFile,
+                                        geometry.width,
+                                        geometry.height,
+                                        readYoloBoxes(nativeFile, geometry.width, geometry.height));
+                    } else if (raster != null) existing = readMaskSample(image, raster);
+                    if (existing != null) {
+                        for (Box b : existing.boxes) maxId = Math.max(maxId, b.classId);
+                        found.add(new AnnotatedDetection(image, existing.mask, null, existing));
+                    }
+                }
+            }
+        }
+        while (names.size() <= maxId)
+            names.add(names.isEmpty() ? DEFAULT_CLASS_NAME : "class_" + names.size());
+        // With no class metadata, all closed ROIs are examples of the same detection class.
+        if (names.isEmpty()) names.add(DEFAULT_CLASS_NAME);
+        List<MaskSample> train = new ArrayList<>(), val = new ArrayList<>();
+        for (Map.Entry<String, List<AnnotatedDetection>> group : sources.entrySet())
+            for (AnnotatedDetection item : group.getValue()) {
+                List<MaskSample> dest = group.getKey().equals("train") ? train : val;
+                if (item.match == null) {
+                    dest.add(item.nativeSample);
+                    continue;
+                }
+                RoiAnnotations a = item.match.annotations;
+                List<Box> boxes = new ArrayList<>();
+                for (RoiAnnotations.Region r : a.eligible(true)) {
+                    java.awt.geom.Rectangle2D b = r.detectionBounds();
+                    int id = detectionClass(r, names);
+                    boxes.add(
+                            new Box(
+                                    id,
+                                    b.getMinX(),
+                                    b.getMinY(),
+                                    b.getMaxX(),
+                                    b.getMaxY(),
+                                    boxes.size()));
+                }
+                dest.add(new MaskSample(item.image, item.source, a.width, a.height, boxes));
+            }
+        if (train.isEmpty()) throw new IOException("No annotated training images in " + input);
+        if (split != null) {
+            split.assignDetections(
+                    train,
+                    val,
+                    p -> p.image,
+                    p -> p.mask,
+                    p -> !p.boxes.isEmpty(),
+                    1 - TRAIN_FRACTION,
+                    SPLIT_SEED,
+                    (p, region) -> containsBox(p.boxes, region));
+            if (train.size() + val.size() == 1
+                    || java.util.stream.Stream.concat(train.stream(), val.stream())
+                            .anyMatch(p -> split.previouslySpatial(p.image)))
+                return spatialDataset(
+                        input.getName(), model, modelsDir, names, train, val, size, split, log);
+        }
+        GenerationStats ts = new GenerationStats(), vs = new GenerationStats();
+        return writeGeneratedDataset(
+                createUniqueGeneratedRoot(input.getName(), model, modelsDir),
+                names,
+                toGeneratedSamplesFromMasks(train, size, log, "training", ts),
+                toGeneratedSamplesFromMasks(val, size, log, "validation", vs),
+                val.isEmpty(),
+                size,
+                log,
+                ts,
+                vs);
+    }
+
     private static boolean needsRegions(List<YoloSample> train, List<YoloSample> val, TrainingSplit assignment) {
         return train.size()+val.size() == 1 || java.util.stream.Stream.concat(train.stream(), val.stream())
                 .anyMatch(p -> assignment.previouslySpatial(p.image));
@@ -270,27 +530,27 @@ final class YoloDatasetPreparer {
         List<GeneratedSample> training = new ArrayList<>(), validation = new ArrayList<>();
         GenerationStats trainStats = new GenerationStats(), valStats = new GenerationStats();
         for (List<MaskSample> group : Arrays.asList(train,val)) for (MaskSample sample : group) {
-            if (train.size()+val.size() != 1 && !assignment.previouslySpatial(sample.image)) {
-                (group == train ? training : validation).addAll(buildGeneratedSamples(sample.image, sample.width, sample.height,
-                        sample.boxes, imageSize, group == train ? trainStats : valStats));
-                continue;
+                if (train.size()+val.size() != 1 && !assignment.previouslySpatial(sample.image)) {
+                    (group == train ? training : validation).addAll(buildGeneratedSamples(sample.image, sample.width, sample.height,
+                            sample.boxes, imageSize, group == train ? trainStats : valStats));
+                    continue;
+                }
+                Rectangle trainRegion = rectangle(assignment.retainedBounds(sample.image, "train"));
+                Rectangle valRegion = rectangle(assignment.retainedBounds(sample.image, "val"));
+                Rectangle field = new Rectangle(0, 0, sample.width, sample.height);
+                boolean keep = trainRegion != null && valRegion != null && !trainRegion.intersects(valRegion)
+                        && field.contains(trainRegion) && field.contains(valRegion)
+                        && trainRegion.union(valRegion).equals(field)
+                        && sample.boxes.stream().allMatch(box -> box.fullyInside(trainRegion) || box.fullyInside(valRegion));
+                Rectangle[] regions = keep ? new Rectangle[]{trainRegion, valRegion} : disjointRegions(sample);
+                for (int i=0; i<2; i++) {
+                    List<Box> boxes = new ArrayList<>();
+                    for (Box box : sample.boxes) if (box.fullyInside(regions[i])) boxes.add(box.relativeTo(regions[i]));
+                    (i == 0 ? training : validation).add(GeneratedSample.crop(sample.image,regions[i],boxes));
+                }
+                assignment.recordSpatial(sample.image,sample.mask,bounds(regions[0]),bounds(regions[1]));
+                log(log, "Using disjoint training and validation regions of " + sample.image.getName() + ".");
             }
-            Rectangle trainRegion = rectangle(assignment.retainedBounds(sample.image, "train"));
-            Rectangle valRegion = rectangle(assignment.retainedBounds(sample.image, "val"));
-            Rectangle field = new Rectangle(0, 0, sample.width, sample.height);
-            boolean keep = trainRegion != null && valRegion != null && !trainRegion.intersects(valRegion)
-                    && field.contains(trainRegion) && field.contains(valRegion)
-                    && trainRegion.union(valRegion).equals(field)
-                    && sample.boxes.stream().allMatch(box -> box.fullyInside(trainRegion) || box.fullyInside(valRegion));
-            Rectangle[] regions = keep ? new Rectangle[]{trainRegion, valRegion} : disjointRegions(sample);
-            for (int i=0; i<2; i++) {
-                List<Box> boxes = new ArrayList<>();
-                for (Box box : sample.boxes) if (box.fullyInside(regions[i])) boxes.add(box.relativeTo(regions[i]));
-                (i == 0 ? training : validation).add(GeneratedSample.crop(sample.image,regions[i],boxes));
-            }
-            assignment.recordSpatial(sample.image,sample.mask,bounds(regions[0]),bounds(regions[1]));
-            log(log, "Using disjoint training and validation regions of " + sample.image.getName() + ".");
-        }
         return writeGeneratedDataset(createUniqueGeneratedRoot(sourceName,modelName,modelsDir),names,training,validation,
                 false,imageSize,log,trainStats,valStats);
     }
@@ -870,7 +1130,11 @@ final class YoloDatasetPreparer {
     private static List<GeneratedSample> buildGeneratedSamples(
             File image, int width, int height, List<Box> boxes, int imageSize, GenerationStats stats) {
         List<GeneratedSample> generated = new ArrayList<GeneratedSample>();
-        if (boxes == null || boxes.isEmpty()) {
+        if (boxes != null && boxes.isEmpty()) {
+            generated.add(GeneratedSample.full(image, width, height, boxes));
+            return generated;
+        }
+        if (boxes == null) {
             return generated;
         }
         int yoloImageSize = Math.max(1, imageSize);
@@ -1643,16 +1907,16 @@ final class YoloDatasetPreparer {
 
     private static void writeReferences(File root, Map<String, Map<String, Object>> entries) throws IOException {
         if (!entries.isEmpty()) try (java.io.Writer writer = Files.newBufferedWriter(new File(root, SAMPLES_MANIFEST).toPath(), StandardCharsets.UTF_8)) {
-            new Gson().toJson(entries, writer);
-        }
+                new Gson().toJson(entries, writer);
+            }
     }
 
     private static Map<String, Map<String, Object>> readReferences(File directory) throws IOException {
         for (File parent = directory; parent != null; parent = parent.getParentFile()) {
             File manifest = new File(parent, SAMPLES_MANIFEST);
             if (manifest.isFile()) try (java.io.Reader reader = Files.newBufferedReader(manifest.toPath(), StandardCharsets.UTF_8)) {
-                return new Gson().fromJson(reader, new TypeToken<Map<String, Map<String, Object>>>() {}.getType());
-            }
+                    return new Gson().fromJson(reader, new TypeToken<Map<String, Map<String, Object>>>() {}.getType());
+                }
         }
         return Collections.emptyMap();
     }

@@ -162,13 +162,16 @@ public final class SegmentationDatasetPreparer {
         Summary summary = new Summary();
         summary.sourceDescription = discovery.description;
         summary.explicitValidationSplit = !discovery.val.rawPairs.isEmpty();
-        Split train = validateSplit("train", discovery.train, summary, target);
-        Split val = validateSplit("val", discovery.val, summary, target);
-        if (target != Framework.STARDIST && summary.missingMasks > 0) {
-            throw new IllegalArgumentException((target == Framework.CROSS_GOOSE ? "Cross-GOOSE" : "UNet")
-                    + " training requires one mask per image. Missing masks: "
-                    + summary.missingMasks + firstItems(summary.missingMaskExamples));
-        }
+        boolean hasSidecars = hasSidecars(discovery);
+        Path cache =
+                hasSidecars
+                        ? (assignment == null
+                                ? createUniqueGeneratedRoot(input.getName(), modelName, modelsDir)
+                                        .toPath()
+                                : assignment.annotationCache())
+                        : null;
+        Split train = validateSplit("train", discovery.train, summary, target, cache);
+        Split val = validateSplit("val", discovery.val, summary, target, cache);
         if (train.pairs.isEmpty()) {
             throw new IllegalArgumentException("No valid training image/mask pairs remain after dataset checks.");
         }
@@ -188,8 +191,16 @@ public final class SegmentationDatasetPreparer {
                 || summary.requiresFilteredDataset() || channelPlan.normalizationRequired;
         if (assignment != null) {
             List<Pair> training = new ArrayList<>(train.pairs), validation = new ArrayList<>(val.pairs);
-            boolean changed = assignment.assign(training, validation, p -> p.image, p -> p.mask,
-                    p -> p.objectCount > 0, validFraction, SPLIT_SEED, true);
+            boolean changed =
+                    assignment.assign(
+                            training,
+                            validation,
+                            p -> p.image,
+                            p -> p.annotation,
+                            p -> p.objectCount > 0,
+                            validFraction,
+                            SPLIT_SEED,
+                            true);
             train = new Split("train", training);
             val = new Split("val", validation);
             summary.generatedValidationSplit = changed && !summary.explicitValidationSplit;
@@ -204,11 +215,32 @@ public final class SegmentationDatasetPreparer {
 
         File datasetRoot = input;
         boolean generated = false;
-        if (needsGeneratedDataset) {
+        if (hasSidecars) {
+            datasetRoot = cache.resolve("dataset").toFile();
+            Files.createDirectories(datasetRoot.toPath());
+            Map<String, List<List<String>>> sources = new LinkedHashMap<>();
+            for (Split group : Arrays.asList(train, val)) {
+                List<List<String>> files = new ArrayList<>();
+                for (Pair pair : group.pairs)
+                    files.add(
+                            Arrays.asList(
+                                    pair.image.getAbsolutePath(), pair.mask.getAbsolutePath()));
+                sources.put(group.name, files);
+            }
+            Files.writeString(
+                    datasetRoot.toPath().resolve("jdll-source-pairs.json"),
+                    new com.google.gson.Gson().toJson(sources));
+            generated = true;
+        } else if (needsGeneratedDataset) {
             datasetRoot = writeLinkedDataset(input.getName(), modelName, modelsDir, train, val,
                     channelPlan, logConsumer, assignment != null);
             generated = true;
         }
+        if (generated && new File(input, "classes.json").isFile())
+            Files.copy(
+                    input.toPath().resolve("classes.json"),
+                    datasetRoot.toPath().resolve("classes.json"),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         logSummary(logConsumer, datasetRoot, generated, summary, train, val);
         return new PreparedDataset(datasetRoot, generated, summary, channelPlan.targetChannels, dimensionality,
                 assignment == null ? null : assignment.spatialSource());
@@ -216,23 +248,45 @@ public final class SegmentationDatasetPreparer {
 
     /** Discover original image/mask paths for backends that validate pixels and split domains themselves. */
     public static Map<String, List<List<String>>> discoverSourcePairs(File root) throws IOException {
+        return discoverSourcePairs(root, null);
+    }
+
+    public static Map<String, List<List<String>>> discoverSourcePairs(
+            File root, Path annotationCache) throws IOException {
         Discovery discovery = discover(root, Framework.UNET);
         if (discovery.train.rawPairs.isEmpty()) throw new IOException("No training image/mask pairs in " + root);
         if (discovery.val.rawPairs.isEmpty()) {
             for (String alias : VAL_ALIASES) {
                 Path folder = new File(root, alias).toPath();
                 if (Files.isDirectory(folder)) try (java.util.stream.Stream<Path> paths = Files.walk(folder)) {
-                    if (paths.anyMatch(p -> Files.isRegularFile(p) && hasExtension(p.toFile(), IMAGE_EXTENSIONS)))
-                        throw new IOException("Incomplete validation dataset in " + root);
-                }
+                        if (paths.anyMatch(p -> Files.isRegularFile(p) && hasExtension(p.toFile(), IMAGE_EXTENSIONS)))
+                            throw new IOException("Incomplete validation dataset in " + root);
+                    }
             }
         }
         Map<String, List<List<String>>> result = new LinkedHashMap<>();
         for (LayoutResult split : Arrays.asList(discovery.train, discovery.val)) {
             List<List<String>> pairs = new ArrayList<>();
             for (RawPair pair : split.rawPairs) {
-                if (pair.mask == null) throw new IOException((pair.missingMask ? "Missing mask for " :
-                        "Ambiguous masks for ") + pair.image);
+                if (annotationCache != null) {
+                    TrainingAnnotations.Match match =
+                            TrainingAnnotations.resolveInDirectories(
+                                    pair.image,
+                                    pair.annotationDirectories,
+                                    pair.mask != null || pair.ambiguousMasks != null,
+                                    false);
+                    if (match != null) {
+                        pairs.add(
+                                Arrays.asList(
+                                        pair.image.getAbsolutePath(),
+                                        match.annotations
+                                                .write(annotationCache, match.file)
+                                                .toString()));
+                        continue;
+                    }
+                }
+                if (pair.missingMask) continue;
+                if (pair.mask == null) throw new IOException("Ambiguous masks for " + pair.image);
                 pairs.add(Arrays.asList(pair.image.getAbsolutePath(), pair.mask.getAbsolutePath()));
             }
             result.put(split == discovery.train ? "train" : "val", pairs);
@@ -249,11 +303,16 @@ public final class SegmentationDatasetPreparer {
         boolean has3d = false;
         boolean unresolved = false;
         for (RawPair pair : pairs) {
-            if (pair.missingMask || pair.ambiguousMasks != null) {
+            boolean sidecar =
+                    TrainingAnnotations.hasCandidateInDirectories(pair.image, pair.annotationDirectories);
+            if (!sidecar && (pair.missingMask || pair.ambiguousMasks != null)) {
                 continue;
             }
             try {
-                int depth = unetPairDepth(pair);
+                int depth =
+                        sidecar
+                                ? SegmentationImageGeometry.read(pair.image).spatialDepth()
+                                : unetPairDepth(pair);
                 has2d |= depth == 1;
                 has3d |= depth > 1;
                 unresolved |= depth == 0;
@@ -308,6 +367,15 @@ public final class SegmentationDatasetPreparer {
                 return new LayoutResult(splitName, layout.directlyDigestible, pairs);
             }
         }
+        for (String alias : IMAGE_ALIASES) {
+            for (File folder :
+                    Arrays.asList(
+                            new File(splitRoot, alias),
+                            new File(new File(root, alias), splitName))) {
+                LayoutResult adjacent = findMixed(folder, splitName);
+                if (containsSidecar(adjacent)) return adjacent;
+            }
+        }
         if (splitRoot.isDirectory()) {
             LayoutResult mixed = findMixed(splitRoot, splitName + " mixed folder");
             if (!mixed.rawPairs.isEmpty()) {
@@ -321,6 +389,10 @@ public final class SegmentationDatasetPreparer {
         File imageRoot = firstAliasFolder(root, IMAGE_ALIASES);
         File maskRoot = firstAliasFolder(root, MASK_ALIASES);
         List<RawPair> pairs = pair(imageRoot, maskRoot, false);
+        if (pairs.isEmpty() && imageRoot != null) {
+            LayoutResult adjacent = findMixed(imageRoot, "root");
+            if (containsSidecar(adjacent)) return adjacent;
+        }
         return new LayoutResult("root", !pairs.isEmpty(), pairs);
     }
 
@@ -351,6 +423,28 @@ public final class SegmentationDatasetPreparer {
     }
 
     private static List<RawPair> pair(File imageRoot, File maskRoot, boolean mixed) throws IOException {
+        List<RawPair> pairs = rasterPairs(imageRoot, maskRoot, mixed);
+        if (pairs.isEmpty()) return pairs;
+        List<File> directories = annotationDirectories(imageRoot, maskRoot);
+        if (directories.size() > 1 && pairs.stream().anyMatch(p -> p.missingMask)
+                && pairs.stream().anyMatch(p -> TrainingAnnotations.hasCandidateInDirectories(p.image, directories))) {
+            Map<File, RawPair> alternatives = new HashMap<>();
+            for (File directory : directories) {
+                if (directory.equals(maskRoot)) continue;
+                for (RawPair candidate : rasterPairs(imageRoot, directory, imageRoot.equals(directory))) {
+                    if (!candidate.missingMask) alternatives.putIfAbsent(candidate.image, candidate);
+                }
+            }
+            pairs.replaceAll(p -> p.missingMask ? alternatives.getOrDefault(p.image, p) : p);
+        }
+        for (RawPair pair : pairs) {
+            pair.annotationDirectory = maskRoot;
+            pair.annotationDirectories = directories;
+        }
+        return pairs;
+    }
+
+    private static List<RawPair> rasterPairs(File imageRoot, File maskRoot, boolean mixed) throws IOException {
         if (imageRoot == null || maskRoot == null || !imageRoot.isDirectory() || !maskRoot.isDirectory()) {
             return Collections.emptyList();
         }
@@ -458,11 +552,105 @@ public final class SegmentationDatasetPreparer {
         return 0;
     }
 
-    private static Split validateSplit(String name, LayoutResult layout, Summary summary, Framework framework)
+    private static boolean containsSidecar(LayoutResult layout) {
+        return layout.rawPairs.stream()
+                .anyMatch(p -> TrainingAnnotations.hasCandidateInDirectories(p.image, p.annotationDirectories));
+    }
+
+    private static boolean hasSidecars(Discovery discovery) {
+        return containsSidecar(discovery.train) || containsSidecar(discovery.val);
+    }
+
+    /** Source image and optional parallel annotation directory and paired raster mask. */
+    public static final class AnnotationSource {
+        public final File image, annotationDirectory, raster;
+
+        public AnnotationSource(File image, File annotationDirectory, File raster) {
+            this.image = image;
+            this.annotationDirectory = annotationDirectory;
+            this.raster = raster;
+        }
+    }
+
+    /** Adjacent sidecars and the matching relative paths under recognized parallel label directories. */
+    public static List<File> annotationDirectories(File images, File primary) {
+        Set<File> directories = new LinkedHashSet<>();
+        if (primary != null && primary.isDirectory()) directories.add(primary);
+        for (File base = images; base != null && base.getParentFile() != null; base = base.getParentFile()) {
+            if (!IMAGE_ALIASES.contains(base.getName().toLowerCase(Locale.ROOT))) continue;
+            Path relative = base.toPath().relativize(images.toPath());
+            for (String alias : MASK_ALIASES) {
+                File parallel = new File(base.getParentFile(), alias).toPath().resolve(relative).toFile();
+                if (parallel.isDirectory()) directories.add(parallel);
+            }
+            break;
+        }
+        directories.add(images);
+        return new ArrayList<>(directories);
+    }
+
+    /** Index a YOLO image directory using the segmentation workflows' raster pairing rules. */
+    public static Map<File, File> pairedRasterMasks(File images, List<File> annotationDirectories)
+            throws IOException {
+        Map<File, File> masks = new LinkedHashMap<>();
+        for (File directory : annotationDirectories) {
+            for (RawPair pair : rasterPairs(images, directory, images.equals(directory))) {
+                if (pair.mask != null) masks.putIfAbsent(pair.image, pair.mask);
+            }
+        }
+        return masks;
+    }
+
+    /** Reuse segmentation pairing (including raster-mask fallback) for folder-based detection. */
+    public static Map<String, List<AnnotationSource>> detectionSources(File root)
+            throws IOException {
+        Discovery discovery = discover(root, Framework.UNET);
+        Map<String, List<AnnotationSource>> groups = new LinkedHashMap<>();
+        for (LayoutResult layout : Arrays.asList(discovery.train, discovery.val)) {
+            List<AnnotationSource> items = new ArrayList<>();
+            for (RawPair p : layout.rawPairs)
+                items.add(new AnnotationSource(p.image, p.annotationDirectory, p.mask));
+            groups.put(layout == discovery.train ? "train" : "val", items);
+        }
+        return groups;
+    }
+
+    private static Split validateSplit(
+            String name, LayoutResult layout, Summary summary, Framework framework, Path cache)
             throws IOException {
         List<Pair> valid = new ArrayList<Pair>();
         for (RawPair raw : layout.rawPairs) {
             summary.sourceImages++;
+            if (cache != null) {
+                TrainingAnnotations.Match match =
+                        TrainingAnnotations.resolveInDirectories(
+                                raw.image,
+                                raw.annotationDirectories,
+                                raw.mask != null || raw.ambiguousMasks != null,
+                                false);
+                if (match != null) {
+                    ImageInfo image = readImageInfo(raw.image);
+                    if (image == null) throw new IOException("Cannot inspect image " + raw.image);
+                    File index = match.annotations.write(cache, match.file).toFile();
+                    int count = match.annotations.eligible(false).size();
+                    summary.sourceMasks++;
+                    summary.objects += count;
+                    if (count == 0) summary.emptyMasks++;
+                    summary.countImageChannels(image.sourceChannels, image.effectiveChannels);
+                    Pair pair =
+                            new Pair(
+                                    raw.image,
+                                    index,
+                                    raw.key,
+                                    count,
+                                    image.sourceChannels,
+                                    image.effectiveChannels,
+                                    match.annotations.depth);
+                    pair.annotation = match.file;
+                    valid.add(pair);
+                    continue;
+                }
+            }
             if (raw.missingMask) {
                 summary.missingMasks++;
                 addExample(summary.missingMaskExamples, raw.image.getName());
@@ -1342,6 +1530,8 @@ public final class SegmentationDatasetPreparer {
     }
 
     private static final class RawPair {
+        private File annotationDirectory;
+        private List<File> annotationDirectories;
         private final File image;
         private final File mask;
         private final String key;
@@ -1373,6 +1563,7 @@ public final class SegmentationDatasetPreparer {
     }
 
     private static final class Pair {
+        private File annotation;
         private final File image;
         private final File mask;
         private final String key;
@@ -1383,6 +1574,7 @@ public final class SegmentationDatasetPreparer {
 
         private Pair(File image, File mask, String key, int objectCount,
                 int sourceImageChannels, int effectiveImageChannels, int depth) {
+            this.annotation = mask;
             this.image = image;
             this.mask = mask;
             this.key = key;

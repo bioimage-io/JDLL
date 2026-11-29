@@ -24,6 +24,7 @@ pip = "*"
 setuptools = "<81"
 
 [pypi-dependencies]
+jdll-roi = { path = "@jdll-wheel/jdll_roi-0.1.0-py3-none-any.whl" }
 stardist = "==0.9.1"
 csbdeep = "==0.8.2"
 # Compressed TIFF region reads use the Zarr 2 store provided by this tifffile version.

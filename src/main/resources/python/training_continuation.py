@@ -201,6 +201,15 @@ class TrainingRun:
         return names
 
     @staticmethod
+    def domain_index(pair):
+        """StarDist wraps its source; the PyTorch readers carry the mask path directly."""
+        path = getattr(getattr(pair, "source", pair), "mask", None)
+        if path is not None and Path(path).suffix.lower() == ".jroi":
+            from jdll_roi import open_index
+            return open_index(path)
+        return None
+
+    @staticmethod
     def domain_mask(pair):
         if hasattr(pair, "source"):
             mask = pair.source.raw(True)
@@ -218,6 +227,14 @@ class TrainingRun:
 
     def split_annotated_domain(self, pair, train, val):
         import numpy as np
+
+        index = self.domain_index(pair)
+        if index is not None:
+            left, right = index.holdout(
+                pair.region,
+                getattr(self, "minimum_region_shape", (2,) * len(index.shape)),
+            )
+            return ([p for p in train if p is not pair]+[self.region_pair(pair,left)], val+[self.region_pair(pair,right)])
         mask = self.domain_mask(pair)
         for axis in sorted(range(mask.ndim), key=lambda i: -mask.shape[i]):
             view = np.moveaxis(mask, axis, 0)
@@ -270,8 +287,15 @@ class TrainingRun:
                 for r in saved:
                     result[r["split"]].append(self.region_pair(pair, [tuple(v) for v in r["region"]]))
         train, val = result["train"], result["val"]
-        if val and not any(self.domain_mask(p).any() for p in val):
-            annotated = (p for p in sorted(train, key=lambda p: bool(p.region)) if self.domain_mask(p).any())
+
+        def positive(pair):
+            index = self.domain_index(pair)
+            if index is not None:
+                return bool(index.statistics(pair.region).objects)
+            return self.domain_mask(pair).any()
+
+        if val and not any(positive(p) for p in val):
+            annotated = (p for p in sorted(train, key=lambda p: bool(p.region)) if positive(p))
             candidate = next(annotated, None)
             if candidate is None:
                 raise ValueError("No annotated objects remain in the training or validation sources.")
@@ -318,6 +342,10 @@ def validation_signature(root, fields):
     for image, annotation, region in sorted(fields, key=lambda f: tuple(str(v) for v in f)):
         for name in (image, annotation):
             path = Path(name).absolute()
+            if path.suffix.lower() == ".jroi":
+                from jdll_roi import annotation_source
+
+                path = annotation_source(path)
             if path not in files:
                 file_hash = hashlib.sha256()
                 with path.open("rb") as stream:

@@ -61,9 +61,8 @@ images to uint8. Label precision is retained; Java checks that IDs fit int32.
 Only the first mask channel is used. Invalid NumPy masks stop preparation at
 the first offending file, with a path and documentation link.
 
-The Python `jdll-unet` and `jdll-cross-goose` readers must include NumPy support;
-publishing their changes and updating JDLL's pinned Git revisions is required
-before newly installed environments can use this capability.
+JDLL ships the Python training readers inside its JAR. Pixi installs the
+bundled versions when it prepares the training environment.
 
 ## Filesystem Inference
 
@@ -72,3 +71,19 @@ application (Icy, Fiji, etc.). Training does not require host NumPy support. If
 the host cannot open your array, convert it to a supported TIFF or open it using
 a suitable host importer first. Consumers can provide application-specific
 guidance through `getImageFormatDocumentationUrl()`.
+
+## Training with ROI annotations
+
+The image folder can mix annotation formats. For each image, JDLL first asks the host for compatible annotations, then uses an existing raster mask or YOLO label file, then checks for pixel-coordinate GeoJSON. For `field.tif`, DeepIcy looks for `field.xml` and JDLL looks for `field.geojson`. A sidecar may be adjacent to the image or at the matching relative path in a recognized annotation directory, such as `labels/train` for `images/train`. A recognized empty sidecar supplies a negative example when the other sources supply no targets. An image without an annotation source is skipped.
+
+For segmentation, DeepIcy reads closed area ROIs, including polygons and ellipses. It includes rectangles when the same XML also contains an eligible area. YOLO accepts closed ROIs, including rectangles, and uses their bounds. Points and open paths are skipped. Z positions follow Icy, including a 2D ROI assigned to all slices. GeoJSON supports Polygon and MultiPolygon geometries in pixel coordinates with a top-left origin, including holes. Slice features with the same `object_id` describe one object.
+
+U-Net uses the training masks to identify the task in a mixed dataset. For mixed multiclass raster and ROI labels, place `classes.json` at the dataset root, alongside the train and validation directories. An explicit class map also selects semantic training for an ROI-only dataset. Use the raster IDs as keys and ROI class names as values, for example:
+
+```json
+{"0": "background", "3": "no tumor", "7": "tumor"}
+```
+
+For ROI-only training without a class map, U-Net recognizes numbered object names and recurring class names. Semantic inference from names requires two names that each occur in multiple training images and together cover at least 80% of training ROIs. If every nonempty image has just one distinct name, U-Net selects binary segmentation when at least 60% of those images contain a single ROI. With a single nonempty training image bearing one name, five or more ROIs select instance segmentation. The training log records the decision.
+
+Cross-GOOSE retains overlapping instances. Workflows that need an exclusive pixel label report conflicting overlaps during preparation. YOLO uses numeric ROI class IDs and class names declared in its dataset YAML. A dataset with only display names, such as `Cell 17`, trains one detection class.

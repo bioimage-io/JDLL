@@ -148,7 +148,7 @@ public final class PixiEnvironmentResolver {
 		Objects.requireNonNull(cacheSubdirName, "cacheSubdirName");
 
 		File cacheDir = new File(userCacheDir(JDLL_CACHE_DIR_NAME), cacheSubdirName);
-		if (!cacheDir.isDirectory() && !cacheDir.mkdirs()) {
+        if (!cacheDir.isDirectory() && !cacheDir.mkdirs() && !cacheDir.isDirectory()) {
 			throw new RuntimeException("Could not create cache directory: " + cacheDir.getAbsolutePath());
 		}
 		try (InputStream is = PixiEnvironmentResolver.class.getClassLoader().getResourceAsStream(resourcePath)) {
@@ -158,18 +158,58 @@ public final class PixiEnvironmentResolver {
 			byte[] content = readAllBytesJava8(is);
 			String fileName = resourcePath.substring(resourcePath.lastIndexOf('/') + 1);
 			File contentCacheDir = new File(cacheDir, sha256Hex(content).substring(0, 12));
-			if (!contentCacheDir.isDirectory() && !contentCacheDir.mkdirs()) {
+            if (!contentCacheDir.isDirectory()
+                    && !contentCacheDir.mkdirs()
+                    && !contentCacheDir.isDirectory()) {
 				throw new RuntimeException("Could not create cache directory: " + contentCacheDir.getAbsolutePath());
 			}
 			File cachedFile = new File(contentCacheDir, fileName);
 			if (cachedFile.isFile() && cachedFile.length() == content.length) {
 				return cachedFile;
 			}
-			Files.write(cachedFile.toPath(), content);
+            java.nio.file.Path stage =
+                    Files.createTempFile(contentCacheDir.toPath(), ".resource-", ".tmp");
+            try {
+                Files.write(stage, content);
+                try {
+                    Files.move(
+                            stage,
+                            cachedFile.toPath(),
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (java.nio.file.AtomicMoveNotSupportedException unavailable) {
+                    Files.move(
+                            stage,
+                            cachedFile.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(stage);
+            }
 			return cachedFile;
 		} catch (IOException e) {
 			throw new RuntimeException("Could not cache classpath resource: " + resourcePath, e);
 		}
+    }
+
+    /**
+     * Use immutable, local wheel paths so a new installation runs the readers shipped with this
+     * JAR.
+     */
+    static String resolveBundledWheels(String manifest) {
+        if (!manifest.contains("@jdll-wheel/")) return manifest;
+        java.util.regex.Matcher wheels =
+                java.util.regex.Pattern.compile("\"@jdll-wheel/([a-zA-Z0-9_.-]+\\.whl)\"")
+                        .matcher(manifest);
+        StringBuffer resolved = new StringBuffer();
+        while (wheels.find()) {
+            File file = cacheClasspathResource("python/wheels/" + wheels.group(1), "wheels");
+            String path =
+                    new com.google.gson.Gson()
+                            .toJson(file.getAbsolutePath().replace(File.separatorChar, '/'));
+            wheels.appendReplacement(resolved, java.util.regex.Matcher.quoteReplacement(path));
+        }
+        return wheels.appendTail(resolved).toString();
 	}
 
 	private static String sha256Hex(byte[] content) {
