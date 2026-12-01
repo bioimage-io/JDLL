@@ -350,8 +350,9 @@ class DatasetStore:
         for axis in sorted(eligible, key=lambda i: source.shape[i] / patch[i], reverse=True):
             if Path(source.mask).suffix.lower() == ".jroi":
                 from jdll_roi import open_index
+                from jdll_training_continuation import indexed_holdout
 
-                left, right = open_index(source.mask).holdout((), patch, fraction)
+                left, right = indexed_holdout(open_index(source.mask), (), patch, fraction)
                 axis = next(i for i, (a, b) in enumerate(left) if b != source.shape[i])
                 cut = left[axis][1]
                 break

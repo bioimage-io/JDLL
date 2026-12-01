@@ -7,6 +7,33 @@ from pathlib import Path
 from dataclasses import replace
 
 
+def indexed_holdout(index, region, minimum, fraction=0.2):
+    """Choose a seam between whole objects without materializing a plane or volume."""
+    import numpy as np
+
+    analysis = index.statistics(region)
+    bounds = tuple(region) or tuple((0, n) for n in index.shape)
+    for axis in sorted(range(len(bounds)), key=lambda i: -analysis.shape[i] / minimum[i]):
+        n = analysis.shape[axis]
+        difference = np.zeros(n + 1, dtype=np.int64)
+        start, end = n, 0
+        for obj in analysis.objects.values():
+            lo, hi = obj.bounds[axis]
+            start, end = min(start, hi), max(end, lo)
+            difference[lo + 1] += 1
+            difference[hi] -= 1
+        lo, hi = max(minimum[axis], start), min(n - minimum[axis], end)
+        if lo > hi:
+            continue
+        choices = np.flatnonzero(np.cumsum(difference)[lo : hi + 1] == 0) + lo
+        if len(choices):
+            cut = bounds[axis][0] + int(choices[np.argmin(np.abs(choices - n * (1 - fraction)))])
+            left, right = list(bounds), list(bounds)
+            left[axis], right[axis] = (bounds[axis][0], cut), (cut, bounds[axis][1])
+            return tuple(left), tuple(right)
+    raise ValueError(f"No disjoint spatial holdout containing complete objects in {index.source}")
+
+
 def atomic_json(path, value):
     path = Path(path)
     tmp = path.with_name("." + path.name + ".tmp")
@@ -230,8 +257,8 @@ class TrainingRun:
 
         index = self.domain_index(pair)
         if index is not None:
-            left, right = index.holdout(
-                pair.region,
+            left, right = indexed_holdout(
+                index, pair.region,
                 getattr(self, "minimum_region_shape", (2,) * len(index.shape)),
             )
             return ([p for p in train if p is not pair]+[self.region_pair(pair,left)], val+[self.region_pair(pair,right)])

@@ -30,9 +30,7 @@ public final class PixiEnvironmentSpec {
             final File environmentDirectory,
             final List<String> manualNoDeps) {
         this.selectedEnvironment = Objects.requireNonNull(selectedEnvironment, "selectedEnvironment");
-        this.pixiTomlContent =
-                PixiEnvironmentResolver.resolveBundledWheels(
-                        Objects.requireNonNull(pixiTomlContent, "pixiTomlContent"));
+        this.pixiTomlContent = Objects.requireNonNull(pixiTomlContent, "pixiTomlContent");
         this.environmentDirectory = Objects.requireNonNull(environmentDirectory, "environmentDirectory");
         if (manualNoDeps == null)
         	this.manualNoDeps = new ArrayList<String>();

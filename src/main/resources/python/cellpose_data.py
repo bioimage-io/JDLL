@@ -13,7 +13,7 @@ from jdll_unet.geometry import (DomainReader, assert_disjoint, inspect_pair, loa
 from jdll_unet.image_reading import image_reading_session
 from jdll_unet.io import DatasetSplits, ImageMaskPair, discover_dataset
 from skimage.measure import label
-from jdll_training_continuation import atomic_json, read_json, validation_signature
+from jdll_training_continuation import atomic_json, indexed_holdout, read_json, validation_signature
 
 
 def single_holdout(pair, reader):
@@ -22,8 +22,8 @@ def single_holdout(pair, reader):
         from jdll_roi import open_index
 
         index = open_index(pair.mask)
-        left, right = index.holdout(
-            pair.region, (1, 2, 2) if len(index.shape) == 3 else (2, 2)
+        left, right = indexed_holdout(
+            index, pair.region, (1, 2, 2) if len(index.shape) == 3 else (2, 2)
         )
         return [replace(pair,region=left)], [replace(pair,region=right)]
     mask = load_domain_mask(pair, reader=reader, raw=True)

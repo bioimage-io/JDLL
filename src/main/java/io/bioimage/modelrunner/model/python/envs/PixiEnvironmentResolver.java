@@ -192,26 +192,6 @@ public final class PixiEnvironmentResolver {
 		}
     }
 
-    /**
-     * Use immutable, local wheel paths so a new installation runs the readers shipped with this
-     * JAR.
-     */
-    static String resolveBundledWheels(String manifest) {
-        if (!manifest.contains("@jdll-wheel/")) return manifest;
-        java.util.regex.Matcher wheels =
-                java.util.regex.Pattern.compile("\"@jdll-wheel/([a-zA-Z0-9_.-]+\\.whl)\"")
-                        .matcher(manifest);
-        StringBuffer resolved = new StringBuffer();
-        while (wheels.find()) {
-            File file = cacheClasspathResource("python/wheels/" + wheels.group(1), "wheels");
-            String path =
-                    new com.google.gson.Gson()
-                            .toJson(file.getAbsolutePath().replace(File.separatorChar, '/'));
-            wheels.appendReplacement(resolved, java.util.regex.Matcher.quoteReplacement(path));
-        }
-        return wheels.appendTail(resolved).toString();
-	}
-
 	private static String sha256Hex(byte[] content) {
 		try {
 			MessageDigest digest = MessageDigest.getInstance("SHA-256");
