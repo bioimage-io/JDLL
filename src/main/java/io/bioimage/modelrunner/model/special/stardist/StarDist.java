@@ -23,6 +23,7 @@ import java.awt.Rectangle;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import io.bioimage.modelrunner.gui.custom.ImageCalibration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -147,6 +148,32 @@ public final class StarDist extends DLModelPytorchProtected {
 	private final Dimensionality dimensionality;
 	private final Map<String, Object> config;
 	private final ObjectScaleMetadata objectScaleMetadata;
+    private ImageCalibration inputCalibration;
+
+    public void setInputCalibration(ImageCalibration calibration) {
+        this.inputCalibration = calibration;
+    }
+
+    public static ImageCalibration effectiveCalibration(String source) {
+        if (source == null) return null;
+        File path = new File(source);
+        File metadata = new File(path.isDirectory() ? path : path.getParentFile(), "model_metadata.json");
+        if (!metadata.isFile()) return null;
+        try {
+            Object value = JSONUtils.load(metadata.getAbsolutePath()).get("calibration");
+            if (!(value instanceof Map)) return null;
+            Object effective = ((Map<?,?>) value).get("effective");
+            if (!(effective instanceof Map)) return null;
+            Map<?,?> m = (Map<?,?>)effective;
+            if (!(m.get("x") instanceof Number) || !(m.get("y") instanceof Number)) return null;
+            return ImageCalibration.measured(((Number)m.get("x")).doubleValue(), ((Number)m.get("y")).doubleValue(),
+                    m.get("z") instanceof Number ? ((Number)m.get("z")).doubleValue() : Double.NaN);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private final ImageCalibration modelCalibration;
 	protected Rectangle objectSize;
 
 	private Double threshold = null;
@@ -165,6 +192,7 @@ public final class StarDist extends DLModelPytorchProtected {
 		this.config = normalizedConfig(config);
 		this.nChannels = inferNChannels(this.config);
 		this.dimensionality = dimensionality;
+		this.modelCalibration = effectiveCalibration(modelSource);
 		this.objectScaleMetadata = modelSource == null ? null : loadObjectScaleMetadata(modelSource, dimensionality);
 		super.setInferenceProgressConsumer(inferenceProgressConsumer);
 	}
@@ -534,8 +562,8 @@ public final class StarDist extends DLModelPytorchProtected {
 		long originalDepth = axisSizeOrDefault(originalDims, originalAxes, 'z', 1L);
 		long originalHeight = axisSize(originalDims, originalAxes, 'y');
 		long originalWidth = axisSize(originalDims, originalAxes, 'x');
-		double scale = objectScale(referenceInput);
-		if (needsResize(scale)) {
+		double[] scale = inputScales(referenceInput);
+        if (needsResize(scale[0]) || needsResize(scale[1]) || needsResize(scale[2])) {
 			for (int i = 0; i < tiledInputs.size(); i ++) {
 				Tensor<T> input = tiledInputs.get(i);
 				if (hasSpatialAxes(input)) {
@@ -627,6 +655,25 @@ public final class StarDist extends DLModelPytorchProtected {
 		}
 		return null;
 	}
+
+    private <T extends RealType<T> & NativeType<T>> double[] inputScales(Tensor<T> reference) {
+        boolean calibrated = modelCalibration != null && inputCalibration != null;
+        double x = calibrated ? inputCalibration.x / modelCalibration.x : 1;
+        double y = calibrated ? inputCalibration.y / modelCalibration.y : 1;
+        double xy = Math.sqrt(x*y);
+        double z = calibrated && Double.isFinite(inputCalibration.z) && Double.isFinite(modelCalibration.z)
+                ? inputCalibration.z / modelCalibration.z : xy;
+        double correction = 1;
+        if (objectSize != null && objectSize.width > 0 && objectSize.height > 0) {
+            if (objectScaleMetadata != null && Double.isFinite(objectScaleMetadata.xyDiameter)) {
+                double measured = 2 * Math.sqrt(objectSize.getWidth()*objectSize.getHeight()/Math.PI) * xy;
+                correction = Math.min(1,Math.max(MIN_METADATA_SCALE,objectScaleMetadata.xyDiameter / measured));
+            } else {
+                correction = objectScale(reference) / xy;
+            }
+        }
+        return new double[] {z*correction,y*correction,x*correction};
+    }
 
 	private <T extends RealType<T> & NativeType<T>> double objectScale(final Tensor<T> reference) {
 		if (objectSize == null || objectSize.width <= 0 || objectSize.height <= 0) {
@@ -741,7 +788,7 @@ public final class StarDist extends DLModelPytorchProtected {
 	}
 
 	private static <T extends RealType<T> & NativeType<T>> Tensor<T> resizeTensor(
-			final Tensor<T> input, final double scale) {
+			final Tensor<T> input, final double[] scale) {
 		String axes = input.getAxesOrderString().toLowerCase();
 		RandomAccessibleInterval<T> source = input.getData();
 		long[] sourceDims = source.dimensionsAsLongArray();
@@ -749,10 +796,10 @@ public final class StarDist extends DLModelPytorchProtected {
 		int xAxis = axisIndex(axes, 'x');
 		int yAxis = axisIndex(axes, 'y');
 		int zAxis = axes.indexOf('z');
-		targetDims[xAxis] = Math.max(1L, Math.round(sourceDims[xAxis] * scale));
-		targetDims[yAxis] = Math.max(1L, Math.round(sourceDims[yAxis] * scale));
+		targetDims[xAxis] = Math.max(1L, Math.round(sourceDims[xAxis] * scale[2]));
+		targetDims[yAxis] = Math.max(1L, Math.round(sourceDims[yAxis] * scale[1]));
 		if (zAxis >= 0) {
-			targetDims[zAxis] = Math.max(1L, Math.round(sourceDims[zAxis] * scale));
+			targetDims[zAxis] = Math.max(1L, Math.round(sourceDims[zAxis] * scale[0]));
 		}
 		Img<T> target = new ArrayImgFactory<T>(Util.getTypeFromInterval(source)).create(targetDims);
 		LinearAxis xMap = new LinearAxis(sourceDims[xAxis], targetDims[xAxis]);
@@ -1306,7 +1353,9 @@ public final class StarDist extends DLModelPytorchProtected {
 			if (!Double.isFinite(diameter) || diameter <= 0.0d) {
 				return null;
 			}
-			return new ObjectScaleMetadata(diameter, numericArray(scale.get("anisotropy"), 3));
+			return new ObjectScaleMetadata(diameter, scale.get("model_space_xy_p50") instanceof Number
+                    ? ((Number)scale.get("model_space_xy_p50")).doubleValue()
+                    : dimensions == 2 && scale.containsKey("model_space_p50") ? diameter : Double.NaN, numericArray(scale.get("anisotropy"), 3));
 		} catch (Exception ignored) {
 			return null;
 		}
@@ -1339,11 +1388,12 @@ public final class StarDist extends DLModelPytorchProtected {
 	}
 
 	private static final class ObjectScaleMetadata {
-		private final double objectDiameter;
+		private final double objectDiameter, xyDiameter;
 		private final double[] anisotropy;
 
-		private ObjectScaleMetadata(final double objectDiameter, final double[] anisotropy) {
+		private ObjectScaleMetadata(final double objectDiameter, final double xyDiameter, final double[] anisotropy) {
 			this.objectDiameter = objectDiameter;
+            this.xyDiameter = xyDiameter;
 			this.anisotropy = anisotropy == null ? null : anisotropy.clone();
 		}
 	}
@@ -1918,9 +1968,11 @@ public final class StarDist extends DLModelPytorchProtected {
 				+ "      return stem[:-len(suffix)]" + nl
 				+ "  return stem" + nl
 				+ "def _pairs(image_folder, mask_folder):" + nl
-				+ "  masks = {_mask_key(p): p for p in _files(mask_folder)}" + nl
+				+ "  adjacent = image_folder.resolve() == mask_folder.resolve()" + nl
+				+ "  masks = {_mask_key(p): p for p in _files(mask_folder) if not adjacent or _mask_key(p) != p.stem}" + nl
 				+ "  out = []" + nl
 				+ "  for img in _image_files(image_folder):" + nl
+				+ "    if adjacent and _mask_key(img) != img.stem: continue" + nl
 				+ "    key = img.stem[:-6] if img.stem.lower().endswith('_image') else img.stem" + nl
 				+ "    if key in masks:" + nl
 				+ "      out.append((img, masks[key]))" + nl
@@ -2050,28 +2102,19 @@ public final class StarDist extends DLModelPytorchProtected {
 				+ "def _dataset():" + nl
 				+ "  root = Path(data_dir)" + nl
 				+ "  if 'gt_dir' in globals():" + nl
-				+ "    pairs = _pairs(root, Path(gt_dir))" + nl
-				+ "    random.Random(42).shuffle(pairs)" + nl
-				+ "    n_val = max(1, int(round(len(pairs) * " + validFraction + "))) if len(pairs) > 1 else 0" + nl
-				+ "    return pairs[n_val:], pairs[:n_val]" + nl
-				+ "  train_dir = root / 'train'" + nl
-				+ "  val_dir = root / 'val'" + nl
-				+ "  if not val_dir.is_dir():" + nl
-				+ "    val_dir = root / 'validation'" + nl
-				+ "  if train_dir.is_dir():" + nl
-				+ "    train_pairs = _split_pairs(train_dir)" + nl
-				+ "    val_pairs = _split_pairs(val_dir) if val_dir.is_dir() else []" + nl
+				+ "    train_pairs = _pairs(root, Path(gt_dir))" + nl
 				+ "  else:" + nl
-				+ "    train_pairs = _split_pairs(root)" + nl
-				+ "    val_pairs = []" + nl
-				+ "  if not val_pairs:" + nl
-				+ "    random.Random(42).shuffle(train_pairs)" + nl
-				+ "    n_val = max(1, int(round(len(train_pairs) * " + validFraction + "))) if len(train_pairs) > 1 else 0" + nl
-				+ "    val_pairs = train_pairs[:n_val]" + nl
-				+ "    train_pairs = train_pairs[n_val:]" + nl
-				+ "  if not train_pairs or (not val_pairs and len(train_pairs) != 1):" + nl
-				+ "    raise ValueError('Could not find matching StarDist training/validation image-mask pairs in ' + data_dir)" + nl
-				+ "  return train_pairs, val_pairs" + nl
+				+ "    train_dir = root / 'train'" + nl
+				+ "    train_pairs = _split_pairs(train_dir if train_dir.is_dir() else root)" + nl
+				+ "    if train_dir.is_dir():" + nl
+				+ "      for val_dir in (root / 'val', root / 'validation'):" + nl
+				+ "        if val_dir.is_dir():" + nl
+				+ "          val_pairs = _split_pairs(val_dir)" + nl
+				+ "          if not train_pairs or not val_pairs: raise ValueError('No matching StarDist image-mask pairs in an explicitly supplied split: ' + str(root))" + nl
+				+ "          return train_pairs, val_pairs" + nl
+				+ "  def has_foreground(pair):" + nl
+				+ "    return bool(storage.pairs([pair])[1][0].source.analysis['objects'])" + nl
+				+ "  return stardist_data.automatic_pairs(train_pairs, has_foreground, " + validFraction + ")" + nl
 				+ "def _valid_ratio(values):" + nl
 				+ "  values = np.asarray(values, dtype=np.float64)" + nl
 				+ "  if values.shape != (3,) or not np.all(np.isfinite(values)) or np.any(values <= 0):" + nl
@@ -2139,7 +2182,7 @@ public final class StarDist extends DLModelPytorchProtected {
 				+ "    'object_diameter_p90_px': float(np.percentile(diameters, 90)), 'median_extent_px': [float(value) for value in np.median(extents, axis=0)]," + nl
 				+ "    'median_instances_sampled_per_image': float(np.median(sampled)), 'minimum_instances_sampled_per_image': int(sampled.min())," + nl
 				+ "    'maximum_instances_sampled_per_image': int(sampled.max()), 'median_available_instances_per_image': float(np.median(available))}" + nl
-				+ "def _save_object_statistics(labels):" + nl
+				+ "def _save_object_statistics(labels, reference):" + nl
 				+ "  statistics_path = output_dir / 'dataset_statistics.json'" + nl
 				+ "  metadata_path = output_dir / 'model_metadata.json'" + nl
 				+ "  if metadata_path.exists():" + nl
@@ -2158,8 +2201,10 @@ public final class StarDist extends DLModelPytorchProtected {
 				+ "    'median_extent_px': training['median_extent_px']}" + nl
 				+ "  if n_dim == 3:" + nl
 				+ "    instance_scale['anisotropy'] = [float(value) for value in config.get('anisotropy', [1.0, 1.0, 1.0])]" + nl
+				+ "  instance_scale.update({k:v for k,v in reference.items() if k != 'calibration'})" + nl
+				+ "  instance_scale['model_object_diameter_px'] = reference['model_space_p50']" + nl
 				+ "  with open(metadata_path, 'w', encoding='utf-8') as f:" + nl
-				+ "    json.dump({'schema_version': 1, 'model_family': 'stardist', 'instance_scale': instance_scale}, f, indent=2)" + nl
+				+ "    json.dump({'schema_version': 1, 'model_family': 'stardist', 'calibration': reference.get('calibration',{}), 'instance_scale': instance_scale}, f, indent=2)" + nl
 				+ "  _task_update(message='Measured StarDist median object diameter: %.3f %s. Saved model scale metadata at: %s' % (diameter, instance_scale['size_unit'], metadata_path), info={'type': 'configuration', 'object_diameter_px': diameter, 'path': str(metadata_path)})" + nl
 				+ "def _adapt_input_kernel(kernel, target_shape):" + nl
 				+ "  source_channels = int(kernel.shape[-2])" + nl
@@ -2274,9 +2319,13 @@ public final class StarDist extends DLModelPytorchProtected {
 				+ TrainingCodeUtils.pythonModule("validation_control", "python/validation_control.py")
 				+ TrainingCodeUtils.pythonModule("stardist_sampling", "python/stardist_sampling.py")
 				+ TrainingCodeUtils.pythonModule("jdll_training_continuation", "python/training_continuation.py")
+                + TrainingCodeUtils.pythonModule("annotation_windows", "python/annotation_windows.py")
+                + TrainingCodeUtils.pythonModule("stardist_windows", "python/stardist_windows.py")
                 + TrainingCodeUtils.pythonModule("stardist_validation", "python/stardist_validation.py")
+                + "source_pairs = jdll_training_continuation.source_pairs(data_dir)" + nl
+                + "data_options['cache_mb'] = jdll_training_continuation.paired_cache_mb(source_pairs, data_options.get('cache_mb', 'auto'))" + nl
 				+ "storage = stardist_data.DatasetStore(_read_array, _canonical_array, n_dim, config['n_channel_in'], data_options, _task_update, _cancel_requested)" + nl
-				 + "run = jdll_training_continuation.TrainingRun(output_dir, config['train_epochs'], base_directory, legacy_run)" + nl
+				 + "run = jdll_training_continuation.TrainingRun(output_dir, config['train_epochs'], base_directory, legacy_run, report=lambda msg: _task_update(message=msg))" + nl
                 + "run.spatial_source = spatial_source" + nl
                 + "run.minimum_region_shape = config['train_patch_size']" + nl
                 + "run.source_root = Path(original_dataset).absolute()" + nl
@@ -2292,19 +2341,20 @@ public final class StarDist extends DLModelPytorchProtected {
                 + "    config['train_learning_rate'] = fine_tune_source_config['train_learning_rate']" + nl
                 + "    config['train_epochs'] = run.total" + nl
                 + "run.flush()" + nl
-                + "source_pairs = jdll_training_continuation.source_pairs(data_dir)" + nl
                 + "train_pairs, val_pairs = [[(Path(i), Path(m)) for i,m in source_pairs[s]] for s in ('train','val')] if source_pairs else _dataset()" + nl
 				+ "X_train, Y_train = _load_pairs(train_pairs)" + nl
 				+ "X_val, Y_val = _load_pairs(val_pairs)" + nl
-				+ "if spatial_source or (run.selected and (output_dir / 'split.json').is_file()):" + nl
+                + "automatic_windows = not val_pairs and not spatial_source" + nl
+				+ "if not automatic_windows and (spatial_source or (run.selected and (output_dir / 'split.json').is_file())):" + nl
                 + "  X_train, Y_train, X_val, Y_val = stardist_data.restore_holdout(run, Y_train, Y_val, lambda msg: _task_update(message=msg))" + nl
-                + "if not X_val and len(X_train) == 1:" + nl
+                + "if not automatic_windows and not X_val and len(X_train) == 1:" + nl
 				+ "  X_train, Y_train, X_val, Y_val = storage.spatial_split(X_train, Y_train, config['train_patch_size'], " + validFraction + ")" + nl
 				+ "  val_pairs = list(train_pairs)" + nl
 				+ "train_pairs, val_pairs = [[(a.source.image, a.source.mask) for a in group] for group in (Y_train, Y_val)]" + nl
-                + "run.record_domains(*[[(a.source.image, a.source.mask, getattr(a.source, 'bounds', ())) for a in group] for group in (Y_train, Y_val)])" + nl
-                + "_resolve_anisotropy(train_pairs, Y_train)" + nl
-				+ "_save_object_statistics(Y_train)" + nl
+                + "if not automatic_windows: run.record_domains(*[[(a.source.image, a.source.mask, getattr(a.source, 'bounds', ())) for a in group] for group in (Y_train, Y_val)])" + nl
+                + "X_train, Y_train, X_val, Y_val, original_train, scale_reference, planned = stardist_windows.prepare(Y_train, Y_val, config, base_directory, _measure_image_instances, _resolve_anisotropy, run, automatic_windows, lambda msg: _task_update(message=msg), storage.check)" + nl
+                + "val_pairs = [(y.source.image,y.source.mask) for y in Y_val]" + nl
+				+ "_save_object_statistics(original_train, scale_reference)" + nl
 				+ "with open(stardist_log_path, 'a', encoding='utf-8') as stardist_log, contextlib.redirect_stdout(stardist_log), contextlib.redirect_stderr(stardist_log), tf.device(_jdll_tf_device):" + nl
 				+ "  config_type = Config3D if n_dim == 3 else Config2D" + nl
 				+ "  model_type = StarDist3D if n_dim == 3 else StarDist2D" + nl
@@ -2314,12 +2364,13 @@ public final class StarDist extends DLModelPytorchProtected {
 				+ "    transfer_message = _load_fine_tune_weights(model)" + nl
 				+ "    _task_update(message=transfer_message, info={'type': 'fine_tune', 'message': transfer_message})" + nl
 				+ "  model.prepare_for_training()" + nl
-				+ "  if fine_tune_weights is not None and not run.selected:" + nl
+                + "  if any(y.needs_validity for y in Y_train+Y_val): stardist_validation.install_window_losses(model)" + nl
+				+ "  if X_val and fine_tune_weights is not None and not run.selected:" + nl
 				+ "    _baseline_validation(model, X_val, Y_val)" + nl
 				+ "  model.callbacks.append(JDLLProgressCallback(model, X_val, Y_val))" + nl
-				+ "  validation = stardist_validation.PatchValidation(model, X_val, Y_val, output_dir," + nl
+				+ "  validation = stardist_validation.PatchValidation(model, X_val or X_train[:1], Y_val or Y_train[:1], output_dir," + nl
 				+ "    validation_options, preview_count, _task_update, _cancel_requested, _atomic_npy_save," + nl
-				+ "    source_paths=[str(pair[0]) for pair in val_pairs], request_path=full_validation_request)" + nl
+				+ "    source_paths=[str(y.source.image) for y in (Y_val or Y_train[:1])], request_path=full_validation_request, train_only=not X_val)" + nl
 				+ "  validation.run = run" + nl
 				+ "  best_path = output_dir / str(config.get('train_checkpoint', 'weights_best.h5'))" + nl
 				+ "  last_path = output_dir / str(config.get('train_checkpoint_last', 'weights_last.h5'))" + nl

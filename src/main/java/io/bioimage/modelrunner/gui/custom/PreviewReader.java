@@ -35,6 +35,8 @@ public interface PreviewReader extends AutoCloseable {
 
     Info info();
 
+    default ImageCalibration calibration() { return null; }
+
     /**
      * Reads only this region at Z/T; level L means a 2^L downsample. Return display RGB pixels.
      * Readers should use native pyramid levels where available and keep temporary decoding bounded.

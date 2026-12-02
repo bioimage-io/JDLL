@@ -128,7 +128,7 @@ final class GeoJsonAnnotations {
                 if (i == 0) {
                     firstX = x;
                     firstY = y;
-                } else if (!output.detection) {
+                } else if (!output.detection || !region.rectangle) {
                     int start = Math.max(0, (int) Math.ceil(Math.min(y, prevY) - 0.5));
                     int end = Math.min(output.height, (int) Math.ceil(Math.max(y, prevY) - 0.5));
                     for (int row = start; row < end; row++) {
@@ -145,7 +145,6 @@ final class GeoJsonAnnotations {
         if (output.detection) {
             region.setDetectionBounds(
                     new java.awt.geom.Rectangle2D.Double(minX, minY, maxX - minX, maxY - minY));
-            return;
         }
         for (Map.Entry<Integer, List<Double>> row : crossings.entrySet()) {
             List<Double> xs = row.getValue();

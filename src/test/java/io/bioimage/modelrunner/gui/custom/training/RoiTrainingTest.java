@@ -15,6 +15,97 @@ public class RoiTrainingTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
+    public void admissionIncludesExactFitAndConsidersSmallerSourcesAfterSpill() throws Exception {
+        assertEquals(16L << 20, AnnotationCache.budget(-1));
+        assertEquals(512L << 20, AnnotationCache.budget(16L << 30));
+        File original = tmp.newFile("example.xml");
+        Path root = tmp.newFolder("indices").toPath();
+        RoiAnnotations small = new RoiAnnotations(10, 10, 1);
+        small.region("one", null, false).add(0, 3, 5, 6);
+        long cost = Files.size(small.write(root, original)) + 24;
+        Path job;
+        try (AnnotationCache cache = new AnnotationCache(root, cost)) {
+            job = cache.directory();
+            RoiAnnotations large = new RoiAnnotations(128, 128, 1);
+            assertTrue(large.write(cache, original).toString().endsWith(".jroi"));
+            assertTrue(small.write(cache, original).toString().endsWith(".jref"));
+            assertTrue(small.write(cache, original).toString().endsWith(".jroi"));
+            AnnotationCache.recover(root);
+            assertTrue(Files.isDirectory(job));
+        }
+        assertFalse(Files.exists(job));
+        assertTrue(original.isFile());
+    }
+
+    @Test
+    public void liveReadersProtectCacheAndDeadWorkersAreReclaimed() throws Exception {
+        String python = System.getenv("JDLL_TEST_PYTHON");
+        org.junit.Assume.assumeTrue(python != null);
+        File original = tmp.newFile("source.xml");
+        RoiAnnotations objects = new RoiAnnotations(18, 12, 1);
+        objects.region("cell", null, false).add(0, 3, 5, 12);
+        Path root = tmp.newFolder("workers").toPath();
+        try (AnnotationCache parent = new AnnotationCache(root, 2048);
+             AnnotationCache concurrent = new AnnotationCache(root, 0)) {
+            Path resident = objects.write(parent, original);
+            Path independent = objects.write(concurrent, original);
+            Path ready = tmp.getRoot().toPath().resolve("ready");
+            String code = "import sys; from pathlib import Path; from jdll_roi import open_index; "
+                    + "a=open_index(sys.argv[1]); Path(sys.argv[2]).touch(); sys.stdin.readline(); "
+                    + "assert a.read((3,slice(5,12))).tolist()==[1]*7; print('ok',flush=True); sys.stdin.readline()";
+            Process worker = new ProcessBuilder(python, "-c", code, resident.toString(), ready.toString())
+                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            try {
+                long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(45);
+                while (!Files.exists(ready) && worker.isAlive() && System.nanoTime() < deadline) Thread.sleep(25);
+                assertTrue("Worker did not acquire the reader lease", Files.exists(ready));
+                parent.close();
+                AnnotationCache.recover(root);
+                assertTrue(Files.exists(resident));
+                worker.getOutputStream().write(10);
+                worker.getOutputStream().flush();
+                assertEquals("ok", new BufferedReader(new InputStreamReader(worker.getInputStream())).readLine());
+            } finally {
+                worker.destroyForcibly();
+                assertTrue(worker.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
+            }
+            AnnotationCache.recover(root);
+            assertFalse(Files.exists(parent.directory()));
+            assertTrue(Files.isRegularFile(independent));
+            // Continuation opens a fresh index for the original annotation reference.
+            try (AnnotationCache child = new AnnotationCache(root, 0)) {
+                Path rebuilt = objects.write(child, original);
+                assertArrayEquals(Files.readAllBytes(independent), Files.readAllBytes(rebuilt));
+            }
+            assertTrue(original.isFile());
+        }
+    }
+
+    @Test
+    public void pythonReadsResidentAndSpilledJavaIndices() throws Exception {
+        String python = System.getenv("JDLL_TEST_PYTHON");
+        org.junit.Assume.assumeTrue(python != null);
+        File original = tmp.newFile("field.xml");
+        RoiAnnotations rois = new RoiAnnotations(100, 100, 1);
+        rois.region("first", null, false).add(0, 4, 17, 26);
+        Path base = tmp.newFolder("cache").toPath();
+        try (AnnotationCache ram = new AnnotationCache(base, 65536);
+                AnnotationCache disk = new AnnotationCache(base, 0)) {
+            Path a = rois.write(ram, original), b = rois.write(disk, original);
+            assertTrue(a.toString().endsWith(".jref"));
+            assertTrue(b.toString().endsWith(".jroi"));
+            String check = "import sys,numpy as np; from jdll_roi import open_index; "
+                    + "a,b=map(open_index,sys.argv[1:]); assert a.source==b.source; "
+                    + "np.testing.assert_equal(a.read(),b.read()); "
+                    + "assert a.window_counts(([4],[16,17,18,26])) == {1:2}";
+            Process worker = new ProcessBuilder(python, "-c", check, a.toString(), b.toString())
+                    .redirectErrorStream(true).start();
+            String output = new String(worker.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals(output, 0, worker.waitFor());
+        }
+    }
+
+    @Test
     public void geoJsonWithHoleAndMultipartRetainsOneInstance() throws Exception {
         File image = tmp.newFile("case.png");
         ImageIO.write(new BufferedImage(16, 16, BufferedImage.TYPE_BYTE_GRAY), "png", image);

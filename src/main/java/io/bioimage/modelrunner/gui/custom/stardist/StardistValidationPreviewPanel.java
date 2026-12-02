@@ -73,8 +73,8 @@ public class StardistValidationPreviewPanel extends YoloValidationPreviewPanel {
     private static final double PROBABILITY_OVERLAY_ALPHA = 0.68d;
     private static final String PREVIOUS_SYMBOL = "\u25C0";
     private static final String NEXT_SYMBOL = "\u25B6";
-    private static final String WAITING_MESSAGE = "Validation examples available after the first epoch finishes";
-    private static final String ERROR_MESSAGE = "Could not load validation preview";
+    private static final String WAITING_MESSAGE = "Examples available after the first epoch finishes";
+    private static final String ERROR_MESSAGE = "Could not load preview";
 
     private final YoloImageDisplayPanel imagePanel = new PreviewImagePanel();
     private final TrainingStatusPanel statusPanel = new TrainingStatusPanel();
@@ -150,6 +150,7 @@ public class StardistValidationPreviewPanel extends YoloValidationPreviewPanel {
      */
     @Override
     public void clearPreview() {
+        setTrainingPreview(false);
         if (samples == null) {
             return;
         }
@@ -184,6 +185,7 @@ public class StardistValidationPreviewPanel extends YoloValidationPreviewPanel {
         cancelPreviewLoad();
         try {
             JsonObject root = readJson(jsonPath.trim());
+            readPreviewScope(root);
             List<PreviewSample> loaded = parseSamples(root);
             String selectedImage = getSelectedImagePath();
             int selectedIndex = currentIndex;

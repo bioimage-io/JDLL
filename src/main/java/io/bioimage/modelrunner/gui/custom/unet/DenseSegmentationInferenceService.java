@@ -46,6 +46,8 @@ public interface DenseSegmentationInferenceService {
 
     default Kind regionKind() { return Kind.INSTANCE_PLANES; }
 
+    default void setCalibration(io.bioimage.modelrunner.gui.custom.ImageCalibration size, java.io.File file) {}
+
     void setObjectSize(List<Rectangle2D.Double> boxes);
     void setObjectSizeByTime(IntFunction<Rectangle2D.Double> sizes);
     void cancelCurrentInference();

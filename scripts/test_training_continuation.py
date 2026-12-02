@@ -137,8 +137,10 @@ os._exit(19)
         self.addCleanup(child.finish, "complete")
         train, val = split(child)
         self.assertEqual([p.image.name for p in train], ["old.tif"])
-        self.assertIn(("old.tif", held), [(p.image.name, p.region) for p in val])
-        self.assertIn("new.tif", [p.image.name for p in val])
+        # The edited automatic holdout no longer has a supervised object.
+        # It is replaced by the new annotated source, not retained as a negative.
+        self.assertNotIn(("old.tif", held), [(p.image.name, p.region) for p in val])
+        self.assertEqual(["new.tif"], [p.image.name for p in val])
 
     def test_validation_relocation_edits_and_regions(self):
         def fingerprint(directory, region):

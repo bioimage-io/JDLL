@@ -63,6 +63,13 @@ public final class Unet extends DLModelPytorchProtected {
     private final String dimensions;
     private final int inputChannels;
     private volatile Double objectSize;
+    private io.bioimage.modelrunner.gui.custom.ImageCalibration measuredSpacing;
+    private File calibrationFile;
+
+    public void setCalibration(io.bioimage.modelrunner.gui.custom.ImageCalibration measured, File source) {
+        measuredSpacing = measured;
+        calibrationFile = source;
+    }
 
     private Unet(String modelPath, Map<String, Object> config,
             Consumer<InferenceProgress> inferenceProgressConsumer, String device) {
@@ -357,7 +364,14 @@ public final class Unet extends DLModelPytorchProtected {
                 + ", '" + inRais.get(0).getAxesOrderString().toLowerCase(Locale.ROOT)
                 + "', out_order='" + outOrder + "', output_type='numpy', contiguous=True, n_channels="
                 + inputChannels + ")" + nl;
-        code += inferenceCode(modelPath, objectSize, inputName);
+        String calibration = "";
+        if (measuredSpacing != null) {
+            calibration = ", 'spacing_um': [" + (Double.isFinite(measuredSpacing.z) ? Double.toString(measuredSpacing.z) : "None")
+                    + ", " + measuredSpacing.y + ", " + measuredSpacing.x + "]";
+        } else if (calibrationFile != null) {
+            calibration = ", 'spacing_path': r'" + TrainingCodeUtils.py(calibrationFile.getAbsolutePath()) + "'";
+        }
+        code += inferenceCode(modelPath, objectSize, inputName, calibration);
         code += String.format("handle_output(np.asarray(_jdll_unet_labels).astype('float32'), %s, %s, %s, %s)",
                 SHMS_KEY, SHM_NAMES_KEY, DTYPES_KEY, DIMS_KEY) + nl;
         code += taskOutputsCode();
@@ -366,18 +380,22 @@ public final class Unet extends DLModelPytorchProtected {
 
     /** The Python API call is independent of the shared-memory input/output transport. */
     static String inferenceCode(String modelPath, Double objectSize, String inputName) {
+        return inferenceCode(modelPath, objectSize, inputName, "");
+    }
+
+    private static String inferenceCode(String modelPath, Double objectSize, String inputName, String calibration) {
         String nl = System.lineSeparator();
         String code = "_jdll_unet_infer_config = {'model_path': r'" + TrainingCodeUtils.py(modelPath)
                 + "', 'device': _jdll_unet_device}" + nl;
         if (objectSize != null) {
-            code += "_jdll_unet_infer_config['object_size'] = " + objectSize + nl;
+            code += "_jdll_unet_infer_config['object_diameter_xy' if _jdll_unet_task == 'instance_friendly' else 'semantic_box_area'] = " + objectSize + nl;
         }
         code += "def _jdll_unet_callback(event):" + nl;
         code += "  task.update(message=str(event.get('message', '')), current=event.get('current'), "
                 + "maximum=event.get('maximum'), info=event)" + nl;
         code += "  return True" + nl;
         code += "_jdll_unet_result = jdll_unet_infer(_jdll_unet_infer_config, {'image': " + inputName
-                + "}, callback=_jdll_unet_callback)" + nl;
+                + calibration + "}, callback=_jdll_unet_callback)" + nl;
         code += "_jdll_unet_outputs = _jdll_unet_result['outputs']" + nl;
         code += "if _jdll_unet_task == 'instance_friendly':" + nl;
         code += "  _jdll_unet_labels = _jdll_unet_outputs['labels']" + nl;
@@ -410,6 +428,20 @@ public final class Unet extends DLModelPytorchProtected {
             emitProgress(InferenceProgress.mergeStart());
         } else if ("inference_end".equals(phase)) {
             emitProgress(InferenceProgress.inferenceEnd());
+        }
+    }
+
+    public static boolean hasEffectiveCalibration(String modelPath) {
+        try {
+            Object calibration = loadModelConfig(resolveModelFile(modelPath)).get("calibration");
+            if (!(calibration instanceof Map)) return false;
+            Object effective = ((Map<?,?>) calibration).get("effective");
+            if (!(effective instanceof Map)) return false;
+            Map<?,?> sizes = (Map<?,?>) effective;
+            return sizes.get("x") instanceof Number && sizes.get("y") instanceof Number
+                    && ((Number) sizes.get("x")).doubleValue() > 0 && ((Number) sizes.get("y")).doubleValue() > 0;
+        } catch (IOException | RuntimeException e) {
+            return false;
         }
     }
 
@@ -531,6 +563,7 @@ public final class Unet extends DLModelPytorchProtected {
                 + "_jdll_unet_config = json.loads(r'''" + TrainingCodeUtils.toJson(config) + "''')" + nl
                 + TrainingCodeUtils.resolveDevice("torch", "_jdll_unet_config.get('device', 'cpu')",
                         "_jdll_unet_config['device']", "task.update")
+                + TrainingCodeUtils.pythonModule("annotation_windows", "python/annotation_windows.py")
                 + TrainingCodeUtils.pythonModule("jdll_training_continuation", "python/training_continuation.py")
                 + TrainingCodeUtils.pythonModule("validation_control", "python/validation_control.py")
                 + "_jdll_request_dir = _jdll_unet_config.pop('_jdll_validation_requests', None)" + nl

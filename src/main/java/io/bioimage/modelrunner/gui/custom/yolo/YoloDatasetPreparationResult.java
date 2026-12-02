@@ -24,10 +24,15 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-final class YoloDatasetPreparationResult {
+final class YoloDatasetPreparationResult implements AutoCloseable {
 
     private final File yaml;
     private final Map<String, Object> summary;
+    io.bioimage.modelrunner.gui.custom.training.AnnotationCache annotations;
+
+    @Override public void close() throws java.io.IOException {
+        if (annotations != null) annotations.close();
+    }
 
     YoloDatasetPreparationResult(File yaml, Map<String, Object> summary) {
         this.yaml = yaml.getAbsoluteFile();

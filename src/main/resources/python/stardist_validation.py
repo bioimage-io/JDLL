@@ -56,20 +56,71 @@ def data_generator(model, images, labels, batch_size, length, **overrides):
     return generator(images, labels, batch_size=batch_size, length=length, classes=classes, **kwargs)
 
 
+def install_window_losses(model):
+    """Keep StarDist's normalization and background penalty over valid ray origins."""
+    from stardist.models.base import kld, masked_metric_mae, masked_metric_mse, masked_metric_iou
+    keras = model.keras_model
+    model._jdll_validity = True
+
+    def supervised(fn,ray_target):
+        @tf.autograph.experimental.do_not_convert
+        def loss(y,p):
+            valid = y[...,-1]>0 if ray_target else y[...,0]>=0
+            native = y[...,:-1] if ray_target else y
+            def compute():
+                return tf.reduce_mean(fn(tf.boolean_mask(native,valid),tf.boolean_mask(p,valid)))
+            return tf.cond(tf.reduce_any(valid), compute, lambda: tf.reduce_sum(p)*0)
+        loss.__name__ = fn.__name__
+        return loss
+
+    def ray_metric(make, name):
+        def metric(y,p):
+            return make(y[...,-1:])(y[...,:-1],p)
+        metric.__name__ = name
+        return supervised(metric,True)
+
+    prob,dist,*other = keras.loss
+    # Native StarDist uses negative probability targets for ignored origins. The
+    # distance target has an additional validity channel only inside this adapter.
+    keras.compile(optimizer=keras.optimizer,loss=[supervised(prob,False),supervised(dist,True),*other],
+                  loss_weights=list(model.config.train_loss_weights),
+                  metrics={"prob":supervised(kld,False),"dist":[ray_metric(make,name) for make,name in
+                           ((masked_metric_mae,"relevant_mae"),(masked_metric_mse,"relevant_mse"),(masked_metric_iou,"dist_iou_metric"))]})
+
+
 def crop_batch(model, images, labels, plan):
     """Read only selected crops, then delegate target construction to StarDist."""
-    xs, ys = [], []
+    xs, ys, valid = [], [], []
     for index, start in plan:
         region = tuple(slice(s, s + p) for s, p in zip(start, model.config.train_patch_size))
         ys.append(labels[index][region])
         xs.append(images[index][region])
+        if getattr(model,"_jdll_validity",False):
+            valid.append(labels[index].validity(region) & (ys[-1]>=0))
     generator = data_generator(model, xs, ys, len(xs), 1, foreground_prob=0, sample_ind_cache=False)
     generator.batch = lambda i: np.arange(len(xs))
     inputs, targets = generator[0]
     border = model.config.train_completion_crop if model.config.n_dim == 2 and model.config.train_shape_completion else 0
     if border:
         ys = [y[border:-border, border:-border] for y in ys]
+        valid = [v[border:-border,border:-border] for v in valid]
+    if valid:
+        grid = tuple(slice(None,None,g) for g in model.config.grid)
+        origins = np.stack([v[grid] for v in valid])
+        probability,distance,*other = targets
+        if origins.shape != probability.shape[:-1]:
+            raise RuntimeError("StarDist supervision grid differs from native probability grid")
+        targets = (np.where(origins[...,None],probability,-1),
+                   np.concatenate((distance,origins[...,None].astype(distance.dtype)),axis=-1),*other)
+        ys = [np.where(v,y,-1) for v,y in zip(valid,ys)]
     return inputs, targets, ys
+
+
+def evaluation_labels(label, region):
+    values = np.asarray(label[region])
+    if getattr(label, "needs_validity", False):
+        return np.where(label.validity(region), values, -1)
+    return values
 
 
 def object_counts(target, prediction):
@@ -88,9 +139,11 @@ def object_f1(counts):
 
 class PatchValidation(Callback):
     def __init__(self, model_ref, images, labels, output_dir, options, preview_count,
-                 update, cancelled, save_array, source_paths=None, request_path=None):
+                 update, cancelled, save_array, source_paths=None, request_path=None,train_only=False):
         super().__init__()
         self.ref = model_ref
+        self.train_only = train_only
+        self.fixed_windows = bool(labels and getattr(labels[0],"planned",False))
         self.images, self.labels = images, labels
         self.output = Path(output_dir)
         self.options = dict(options)
@@ -118,7 +171,10 @@ class PatchValidation(Callback):
         self.anchors = []
         self.plan_summary = {}
         self.signature = None
-        if self.dim == 3:
+        if self.fixed_windows:
+            self.plan = [(i,(0,)*self.dim) for i in range(len(labels))]
+            self.sample_count = len(labels)
+        elif self.dim == 3:
             self.update(message='Preparing fixed 3D validation patches.', info={'type': 'validation_plan'})
             batches = int(self.options.get('minimum_batches', 50))
             samples = int(self.options.get('minimum_samples', 100))
@@ -207,12 +263,20 @@ class PatchValidation(Callback):
         with self._sampling_rng():
             return crop_batch(self.ref, self.images, self.labels, self.plan[first:last])
 
-    def _instances(self, shape, arrays):
+    def _instances(self, label, arrays):
         kwargs = {'prob_class': arrays[2]} if len(arrays) > 2 else {}
-        return self.ref._instances_from_prediction(shape, arrays[0][..., 0],
-                    np.maximum(arrays[1], 1e-3), **kwargs)[0]
+        prob = arrays[0][...,0]
+        valid = label >= 0
+        if not valid.all():
+            grid = tuple(slice(None,None,g) for g in self.ref.config.grid)
+            prob = np.where(valid[grid],prob,0.)
+        result = self.ref._instances_from_prediction(label.shape,prob,np.maximum(arrays[1],1e-3),**kwargs)[0]
+        return np.where(valid,result,0)
 
     def on_train_begin(self, logs=None):
+        if self.train_only:
+            self.update(message="Training on all annotated windows. The preview uses a training window.")
+            return
         self.update(message='StarDist validation: %d patches, %d batches; Object F1 at IoU >= 0.5 '
                     '(pooled objects). Best checkpoint uses validation loss.' %
                     (self.sample_count, math.ceil(self.sample_count / self.batch_size)),
@@ -237,7 +301,13 @@ class PatchValidation(Callback):
         self.preview_samples = []
         self.anchors = []
         self.check_cancel()
-        self.full_reason = self.schedule.consume(epoch + 1) if self.dim == 3 else None
+        self.full_reason = self.schedule.consume(epoch + 1) if self.dim == 3 and not self.fixed_windows else None
+        if self.train_only:
+            if self.preview_count:
+                inputs,_,masks = self._batch(0,1)
+                raw = [p.numpy()[0] for p in self.model(inputs,training=False)]
+                self.anchors.append((0,inputs[0][0],masks[0],raw,self._instances(masks[0],raw)))
+            return
         self.update(message='Starting patch validation for epoch %d (%d patches).' % (epoch + 1, self.sample_count),
                     info={'type': 'validation', 'status': 'started', 'epoch': epoch + 1})
         counts = np.zeros(3, dtype=np.int64)
@@ -264,7 +334,7 @@ class PatchValidation(Callback):
                 arrays = [p.numpy() for p in predictions]
                 for offset, mask in enumerate(masks):
                     raw = [p[offset] for p in arrays]
-                    prediction = self._instances(mask.shape, raw)
+                    prediction = self._instances(mask, raw)
                     counts += object_counts(mask, prediction)
                     sample_index = first + offset
                     if sample_index in self.anchor_indices:
@@ -312,7 +382,7 @@ class PatchValidation(Callback):
         geometry = {}
         if self.dim == 3 and enlarge:
             image, label, raw, geometry = self._enlarge(sample_index, raw)
-            prediction = self._instances(label.shape, raw)
+            prediction = self._instances(label, raw)
         elif self.dim == 3:
             geometry = dict(region_start=self.plan[sample_index][1], shape=label.shape,
                             tile_layout=[1, 1, 1], additional_tiles=0)
@@ -402,7 +472,7 @@ class PatchValidation(Callback):
             target /= weights[..., None]
         region = tuple(slice(s, s + size) for s, size in zip(origin, shape))
         layout = [len(p) for p in positions]
-        return self.images[index][region], self.labels[index][region], stitched, {
+        return self.images[index][region], evaluation_labels(self.labels[index], region), stitched, {
             'region_start': origin, 'shape': shape, 'tile_layout': layout,
             'additional_tiles': int(np.prod(layout)) - 1}
 
@@ -447,8 +517,8 @@ class PatchValidation(Callback):
             path = self.output / 'previews' / 'latest.json'
             atomic_json(path, {'epoch': epoch, 'n_dim': self.dim, 'axes': self.ref.config.axes,
                                'anisotropy': getattr(self.ref.config, 'anisotropy', None),
-                               'scope': 'validation_patches', 'samples': self.preview_samples})
-            self.update(message='Saved validation patches for epoch %d at: %s' % (epoch, path),
+                               'scope': 'training' if self.train_only else 'validation_patches', 'samples': self.preview_samples})
+            self.update(message='Saved %s preview for epoch %d at: %s' % ('training' if self.train_only else 'validation',epoch,path),
                         info={'type': 'preview', 'epoch': epoch, 'preview_path': str(path)})
             if self.dim == 3:
                 self.update(message='Validation previews: %d regions, %d extra tiles (excluded from loss and F1).'
@@ -485,8 +555,8 @@ class PatchValidation(Callback):
         try:
             for i, (image, label) in enumerate(zip(self.images, self.labels)):
                 self.check_cancel()
-                prediction = self._full_prediction(image, label.shape, epoch, i)
-                case_counts = object_counts(np.asarray(label), prediction)
+                prediction, target = self._full_prediction(image, label, epoch, i)
+                case_counts = object_counts(target, prediction)
                 counts += case_counts
                 cases.append(dict(source=self.sources[i], object_f1=object_f1(case_counts),
                                   source_region=getattr(getattr(label, 'source', None), 'bounds', None),
@@ -520,8 +590,9 @@ class PatchValidation(Callback):
             self.update(message='Could not save full-validation failure details: ' + str(write_error),
                         info={'type': 'warning'})
 
-    def _full_prediction(self, image, shape, epoch, case):
+    def _full_prediction(self, image, label, epoch, case):
         """Native halo/core tiling and sparse global NMS, without dense volume ray maps."""
+        shape = label.shape
         grid = self.ref.config.grid
         div = self.ref._axes_div_by('ZYX')
         padded = tuple(int(math.ceil(n / d)) * d for n, d in zip(shape, div))
@@ -534,6 +605,7 @@ class PatchValidation(Callback):
             raise MemoryError('Full-volume reconstruction needs approximately %d MiB; validation.full_max_bytes '
                               'allows %d MiB. Regular patch validation/checkpoints are unaffected.' %
                               (estimate // 1024**2, maximum // 1024**2))
+        target = evaluation_labels(label, (slice(None),) * len(shape))
         axes = []
         for n, p, d, halo in zip(padded, self.patch, div, self._tile_overlap()):
             tiling = Tiling.for_n_tiles(n // d, int(math.ceil(n / p)), int(math.ceil(halo / d)))
@@ -564,6 +636,7 @@ class PatchValidation(Callback):
             coords = np.column_stack(np.nonzero(keep))
             coords = (coords + np.array([s.start // g for s, g in zip(writes, grid)])) * np.array(grid)
             valid = np.all(coords < np.array(shape), axis=1)
+            valid[valid] &= target[tuple(coords[valid].T)] >= 0
             probabilities.append(prob[keep][valid])
             distances.append(np.maximum(raw[1][selected][keep][valid], 1e-3))
             points.append(coords[valid])
@@ -578,7 +651,7 @@ class PatchValidation(Callback):
                                       case=case, completed=done, total=total, unit='tiles'))
         self.check_cancel()
         return self.ref._instances_from_prediction(shape, np.concatenate(probabilities), np.concatenate(distances),
-            points=np.concatenate(points), prob_class=np.concatenate(classes) if classes else None)[0]
+            points=np.concatenate(points), prob_class=np.concatenate(classes) if classes else None)[0], target
 
     def optimize_thresholds(self):
         """Keep 2D threshold optimization, but never collect an unbounded dataset."""
@@ -586,23 +659,54 @@ class PatchValidation(Callback):
         budget = int(self.options.get('threshold_max_bytes', self.preview_bytes))
         per_pixel = (self.ref.config.n_channel_in * 4 + 8
                      + 8 * (self.ref.config.n_rays + 1) / math.prod(self.ref.config.grid))
-        if sum(math.prod(y.shape) * per_pixel for y in self.labels) <= budget:
-            return self.ref.optimize_thresholds([np.asarray(x) for x in self.images],
-                                               [np.asarray(y) for y in self.labels], save_to_json=True)
-        for first in range(self.sample_count):
-            self.check_cancel()
-            estimate = math.prod(self.patch) * per_pixel
-            if size + estimate > budget:
-                break
-            inputs, _, masks = self._batch(first, first + 1)
-            images.append(inputs[0][0])
-            labels.append(masks[0])
-            size += estimate
+        if not self.fixed_windows and sum(math.prod(y.shape) * per_pixel for y in self.labels) <= budget:
+            images = [np.asarray(x) for x in self.images]
+            labels = [evaluation_labels(y, (slice(None),) * len(y.shape)) for y in self.labels]
+        else:
+            for first in range(self.sample_count):
+                self.check_cancel()
+                estimate = math.prod(self.patch) * per_pixel
+                if size + estimate > budget:
+                    break
+                inputs, _, masks = self._batch(first, first + 1)
+                images.append(inputs[0][0])
+                labels.append(masks[0])
+                size += estimate
         if not images:
             raise MemoryError('No threshold-optimization patch fits validation.threshold_max_bytes.')
         self.update(message='Optimizing thresholds on %d fixed validation patches (bounded working set).' % len(images),
                     info={'type': 'thresholds', 'samples': len(images)})
-        return self.ref.optimize_thresholds(images, labels, save_to_json=True)
+        if all(np.all(y >= 0) for y in labels):
+            return self.ref.optimize_thresholds(images, labels, save_to_json=True)
+        # Native matching accepts nonnegative labels. Ignore padding both at ray
+        # origins before NMS and in decoded objects before scoring each candidate.
+        from stardist.utils import optimize_threshold
+        from types import SimpleNamespace
+        grid = tuple(slice(None,None,g) for g in self.ref.config.grid)
+        predictions, support = [], {}
+        for image, label in zip(images,labels):
+            self.check_cancel()
+            prob,dist = self.ref.predict(image,n_tiles=self.ref._guess_n_tiles(image),show_tile_progress=False)[:2]
+            valid = label >= 0
+            prob = np.where(valid[grid],prob,0.)
+            support[id(prob)] = valid
+            predictions.append((prob,dist))
+        def decode(shape,prob,dist,**options):
+            self.check_cancel()
+            mask,details = self.ref._instances_from_prediction(shape,prob,dist,**options)
+            return np.where(support[id(prob)],mask,0),details
+        decoder = SimpleNamespace(_instances_from_prediction=decode)
+        labels = [np.maximum(y,0) for y in labels]
+        best,score = None,-np.inf
+        for nms in (.3,.4,.5):
+            prob,value = optimize_threshold(labels,predictions,model=decoder,nms_thresh=nms)
+            if value > score:
+                best,score = dict(prob=float(prob),nms=nms),value
+        if best is None:
+            raise ValueError("No finite threshold score on the fixed StarDist validation support.")
+        self.ref.thresholds = best
+        atomic_json(self.output/"thresholds.json",best)
+        return best
 
 
 class ValidationArtifacts(Callback):
@@ -630,6 +734,8 @@ class ValidationArtifacts(Callback):
             elif hasattr(opt, "_create_all_weights"):
                 opt._create_all_weights(self.model.trainable_variables)
             tf.train.Checkpoint(model=self.model, optimizer=opt).restore(str(prefix)).expect_partial()
+        if self.validation.train_only:
+            return
         score = slot.get("score")
         if run.validation_changed or score is None:
             result = {}
@@ -687,7 +793,7 @@ class ValidationArtifacts(Callback):
         run = getattr(self.validation, "run", None)
         if run:
             if last_name:
-                run.checkpoint("last", epoch + 1, path, state, float(logs["val_loss"]))
+                run.checkpoint("last", epoch + 1, path, state, float(logs["val_loss"]) if "val_loss" in logs else None)
             if improved:
                 run.checkpoint("best", epoch + 1, self.best_path, state, float(self.best))
         self.validation.save_state(epoch + 1)
@@ -710,16 +816,35 @@ def train_with_validation(model, images, labels, validation, epochs, steps):
     if getattr(validation, "run", None) and validation.run.selected:
         validation.initial_epoch = validation.run.start
     def batches():
+        draws = 0
         for _ in range(max(0, epochs - validation.initial_epoch) * steps):
             with validation.sampling_lock:
                 validation.check_cancel()
                 plan = []
                 for _ in range(model.config.train_batch_size):
                     i = int(rng.randint(len(images)))
-                    plan.append((i, sample_start(labels[i], model.config.train_patch_size, rng,
-                                                 rng.rand() < model.config.train_foreground_only)))
+                    label = labels[i]
+                    draws += 1
+                    require_positive = getattr(label, "whole_small", False) and draws % 20 != 0
+                    patch = model.config.train_patch_size
+                    for attempt in range(32):
+                        start = sample_start(label, patch, rng, require_positive or rng.rand() < model.config.train_foreground_only)
+                        if not require_positive:
+                            break
+                        region = tuple(slice(s, s+p) for s,p in zip(start, patch))
+                        if np.any((label[region] > 0) & label.validity(region)):
+                            break
+                    else:
+                        choices = [sorted({0,max(0,n-p)}) for n,p in zip(label.shape,patch)]
+                        start = next((o for o in itertools.product(*choices)
+                                      if np.any(label[tuple(slice(s,s+p) for s,p in zip(o,patch))] > 0)), None)
+                        if start is None:
+                            raise ValueError(f"No supervised StarDist object survived sampling in {label.source.image}")
+                    plan.append((i, start))
                 inputs, targets, _ = crop_batch(model, images, labels, plan)
             yield inputs, targets
+    if validation.train_only:
+        model.callbacks = [cb for cb in model.callbacks if getattr(cb,"monitor",None)!="val_loss"]
     callbacks = [validation] + model.callbacks + [ValidationArtifacts(validation)]
     try:
         worker_kwargs = {} if IS_KERAS_3_PLUS else dict(workers=0, use_multiprocessing=False)

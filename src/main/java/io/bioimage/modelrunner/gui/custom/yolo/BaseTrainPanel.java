@@ -124,6 +124,11 @@ public abstract class BaseTrainPanel extends JPanel {
         setOpaque(true);
         setBackground(YoloUiUtils.PANEL_BG);
         this.validationPreviewPanel = validationPreviewPanel;
+        validationPreviewPanel.addPropertyChangeListener(YoloValidationPreviewPanel.TRAINING_PREVIEW_PROPERTY, event -> {
+            YoloUiUtils.setFullText(validationPreviewButton,
+                    Boolean.TRUE.equals(event.getNewValue()) ? "Training preview" : "Validation preview");
+            revalidate();
+        });
 
         ButtonGroup group = new ButtonGroup();
         group.add(fineTuneRadio);

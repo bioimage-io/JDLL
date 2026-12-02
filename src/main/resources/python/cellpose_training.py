@@ -90,16 +90,34 @@ def initialize_cpnet(config, device):
     return model, origin
 
 
-def evaluate(model, fields, diameter, channels, check, progress, collect_preview=False):
+def regular_validation_fields(fields, provider):
+    if provider is not None and provider.planned:
+        return fields
+    regular = [fields[i] for i in np.linspace(0,len(fields)-1,min(8,len(fields)),dtype=int)]
+    if regular and not any(field["instances"] for field in regular):
+        regular[-1] = next((field for field in fields if field["instances"]),regular[-1])
+    return regular
+
+
+def evaluate(model, fields, diameter, channels, check, progress, collect_preview=False, provider=None, role="val"):
     counts = np.zeros(3, dtype=np.float64)
     items = []
     for index, field in enumerate(fields):
         check()
-        image = tifffile.imread(field["image"])
-        truth = tifffile.imread(field["flow"])[0].astype(np.int32)
+        if provider is None:
+            image = tifffile.imread(field["image"])
+            truth = tifffile.imread(field["flow"])[0].astype(np.int32)
+            valid = None
+        else:
+            image, _, valid, truth = provider.render(field["anchor"],role,
+                                                    allow_empty=role=="val" and not provider.planned)
+            diameter = provider.reference
         # The staged fields have already been channel-mapped and percentile-normalized.
         prediction, _, _ = model.eval(np.moveaxis(image, 0, -1), channels=channels,
                                       channel_axis=-1, normalize=False, diameter=diameter)
+        if valid is not None:
+            prediction = np.where(valid,prediction,0)
+            truth = np.where(valid,truth,0)
         counts += instance_pq_statistics(prediction, truth)
         if collect_preview and index < 3:
             stride = max(1, math.ceil(max(truth.shape) / 768))
@@ -111,7 +129,7 @@ def evaluate(model, fields, diameter, channels, check, progress, collect_preview
     return float(2 * overlap / (truth_count + pred_count)) if truth_count + pred_count else 1., items
 
 
-def save_preview(folder, epoch, items):
+def save_preview(folder, epoch, items, *, scope="validation"):
     shared = folder.parent / "fields"
     folder.mkdir(parents=True, exist_ok=True)
     shared.mkdir(exist_ok=True)
@@ -126,7 +144,7 @@ def save_preview(folder, epoch, items):
                     path.unlink(missing_ok=True)
                     raise
             item["assets"][name] = {"path": str(path)}
-    manifest = {"epoch": epoch, "dimensions": "2d", "items": items}
+    manifest = {"epoch": epoch, "dimensions": "2d", "scope": scope, "items": items}
     write_json(folder / "preview.json", manifest)
     write_json(folder.parent / "latest.json", manifest)
 
@@ -142,7 +160,8 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
     if backend != BACKEND:
         raise ValueError(f"Unsupported Cellpose training backend: {backend}")
     additional = int(config["epochs"])
-    run = TrainingRun(out, additional, config.get("base_weights"), config.get("_jdll_legacy"))
+    run = TrainingRun(out, additional, config.get("base_weights"), config.get("_jdll_legacy"),
+                      report=lambda msg: task.update(message=msg))
     run.info["dataset"] = str(config["dataset"])
     epochs = run.total
     channels = list(config.get("channels", [0, 0]))
@@ -185,19 +204,23 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
             notify(f"Continuing from {selected['kind']} at epoch {run.start}. " +
                    ("Restoring its optimizer." if saved else "Optimizer state unavailable; initializing a fresh optimizer."))
 
-        with tempfile.TemporaryDirectory(prefix=".cellpose-data-", dir=out) as tmp:
+        from jdll_unet.image_reading import image_reading_session
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory(prefix=".cellpose-data-", dir=out) as tmp, image_reading_session() as session, ExitStack() as cleanup:
             work = Path(tmp)
             previews = True
             checkpoint_reserve = 0
             def disable_previews():
                 nonlocal previews
                 previews = False
-                message = "Validation preview unavailable: insufficient disk space. Training continues."
+                message = "Preview unavailable because disk space is insufficient. Training continues."
                 task.update(message=message, info={"type": "preview_unavailable", "reason": message})
-            def check_space(train_pairs, val_pairs):
+            def check_space(train_pairs, val_pairs, planned_bytes=0, preview_pixels=0):
                 nonlocal checkpoint_reserve
                 size = sum(t.numel() * t.element_size() for t in model.net.state_dict().values())
                 required, optional, checkpoint_reserve = disk_budget(train_pairs, val_pairs, epochs, size)
+                required += planned_bytes
+                optional += (12+4*epochs)*preview_pixels
                 free = shutil.disk_usage(out).free
                 if free < required:
                     raise OSError(errno.ENOSPC,
@@ -205,13 +228,13 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
                                   f"dataset. Only {free / 1e9:.2f} GB is free at {out}.")
                 if free < required + optional:
                     disable_previews()
-            data = prepare_dataset(config["dataset"], work, channels, notify, check, sources, check_space, run)
-            write_json(out / "dataset.json", {s: [{k: v for k, v in f.items() if k not in ("image", "flow")}
+            data = prepare_dataset(config["dataset"], work, channels, notify, check, sources, check_space, run,
+                                   session=session,reference=model.diam_mean,cleanup=cleanup)
+            provider = data.pop("provider",None)
+            write_json(out / "dataset.json", {s: [{k: v for k, v in f.items() if k not in ("image", "flow", "anchor")}
                                                     for f in fields] for s, fields in data.items()})
             training, validation = data["train"], data["val"]
-            regular = [validation[i] for i in np.linspace(0, len(validation)-1, min(8, len(validation)), dtype=int)]
-            if not any(field["instances"] for field in regular):
-                regular[-1] = next(field for field in validation if field["instances"])
+            regular = regular_validation_fields(validation, provider)
             batch = min(4 if device.type == "cuda" else 2, len(training))
             execution.update(device=str(device), batch_size=batch)
             status("running")
@@ -233,12 +256,12 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
                 for kind in (("best",) if improved else ()) + (("last",) if last else ()):
                     weights = out / (kind + ".pt")
                     save_weights(model.net, weights)
-                    if kind == "best":
+                    if kind == "best" or (not validation and kind == "last"):
                         # The model picker must be able to open the first published checkpoint after a hard exit.
-                        write_json(out / "model.json", dict(format_version=1, backend=backend, weights="best.pt",
-                                   channels=channels, origin=origin, best_epoch=epoch, reference_diameter_px=model.diam_mean,
+                        write_json(out / "model.json", dict(format_version=1, backend=backend, weights=weights.name,
+                                   channels=channels, origin=origin, **{kind+"_epoch":epoch}, reference_diameter_px=model.diam_mean,
                                    training_diameter_px=float(model.net.diam_labels.item())))
-                    run.checkpoint(kind, epoch, weights, state, list(score))
+                    run.checkpoint(kind, epoch, weights, state, list(score) if score is not None else None)
                 live = {slot["state"] for slot in run.info["checkpoints"].values()}
                 for obsolete in out.glob("training-epoch-*.pt"):
                     if obsolete.name not in live:
@@ -260,10 +283,12 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
                             rates[run.start:epochs] = np.linspace(lr, min(lr, rates[epochs-1]), additional)
                         notify(f"Replanned the remaining native learning-rate schedule for {additional} epochs.")
                     saved = None
+                if not validation:
+                    return
                 previous_score = run.selected.get("score")
                 if run.previous.get("validation") != run.info["validation"] or previous_score is None:
                     pq, _ = evaluate(model, regular, float(model.net.diam_labels.item()), native_channels,
-                                     check, lambda n, total: None)
+                                     check, lambda n, total: None,provider=provider)
                     # A baseline has no native crop loss. Require a strictly better PQ to displace it.
                     best = (pq, 0.)
                     notify(f"Validation changed. Scored the starting weights before training: baseline PQ {pq:.4f}.")
@@ -284,6 +309,27 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
             def on_validation_end(*, epoch, step, total_steps, train_loss, val_loss):
                 nonlocal best
                 check()
+                if not validation:
+                    if not math.isfinite(train_loss):
+                        raise FloatingPointError(f"Non-finite training loss at epoch {epoch}")
+                    checkpoint(epoch,None,False)
+                    history.append(dict(epoch=epoch,train_loss=train_loss))
+                    write_json(out / "metrics.json",history)
+                    send("checkpoint",epoch,step,total_steps,kind="last",path=str(out/"last.pt"))
+                    if previews:
+                        _, items = evaluate(model,training[:1],provider.reference,native_channels,check,
+                                            lambda n,total:None,True,provider,"train")
+                        folder = out/"previews"/f"epoch-{epoch:04d}"
+                        try:
+                            save_preview(folder,epoch,items,scope="training")
+                        except OSError as error:
+                            if not disk_full(error):
+                                raise
+                            disable_previews()
+                        else:
+                            send("preview",epoch,step,total_steps,scope="training",preview_path=str(folder/"preview.json"))
+                    notify(f"Epoch {epoch}/{epochs}  train loss {train_loss:.5f}")
+                    return
                 if not all(map(math.isfinite, (train_loss, val_loss))):
                     raise FloatingPointError(f"Non-finite loss at epoch {epoch} on {device}")
                 diameter = float(model.net.diam_labels.item())
@@ -291,7 +337,7 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
                     send("validation", epoch, step, total_steps, status="progress", current=n, maximum=maximum, unit="fields")
                 folder = out / "previews" / f"epoch-{epoch:04d}"
                 send("validation", epoch, step, total_steps, status="started")
-                pq, items = evaluate(model, regular, diameter, native_channels, check, val_progress, previews)
+                pq, items = evaluate(model, regular, diameter, native_channels, check, val_progress, previews,provider)
                 losses = {"train/total_loss": train_loss, "val/total_loss": val_loss}
                 metrics = {"val/panoptic_quality": pq}
                 score = (pq, -val_loss)
@@ -330,7 +376,7 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
                         schedule.emit("progress", epoch, current=n, maximum=maximum, unit="fields")
                     try:
                         full_pq = pq if len(regular) == len(validation) else evaluate(
-                            model, validation, diameter, native_channels, check, full_progress)[0]
+                            model, validation, diameter, native_channels, check, full_progress,provider=provider)[0]
                     except Cancelled:
                         raise
                     except Exception as error:
@@ -341,31 +387,33 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
                         schedule.finish(epoch, "completed", message=f"Full validation PQ: {full_pq:.4f}",
                                         metrics={"panoptic_quality": full_pq})
                     write_json(out / "metrics.json", history)
-            schedule.emit("ready", supported=True)
+            schedule.emit("ready", supported=bool(validation))
             notify(f"Training native CPnet on {len(training)} planes; validating on {len(validation)}. Device: {device}.")
-            train.train_seg(model.net, train_files=[f["image"] for f in training],
-                            train_labels_files=[f["flow"] for f in training],
-                            test_files=[f["image"] for f in validation], test_labels_files=[f["flow"] for f in validation],
+            inputs = (dict(batch_provider=provider) if provider else
+                      dict(train_files=[f["image"] for f in training],train_labels_files=[f["flow"] for f in training]))
+            test_inputs = {} if provider else dict(test_files=[f["image"] for f in validation],
+                                                    test_labels_files=[f["flow"] for f in validation])
+            train.train_seg(model.net, **inputs, **test_inputs,
                             load_files=False, normalize=False, min_train_masks=0, n_epochs=epochs,
                             batch_size=batch, save_path=work, model_name="final",
                             on_step=on_step, on_validation_end=on_validation_end, validate_each_epoch=True,
                             on_train_begin=on_train_begin, start_epoch=run.start)
             check()
-            if len(history) != additional or not (out / "best.pt").is_file():
-                raise RuntimeError("Native training finished without all expected validation checkpoints")
-            notify("Fitting the diameter estimator for the best validated checkpoint.")
+            export = "best.pt" if validation else "last.pt"
+            if len(history) != additional or not (out / export).is_file():
+                raise RuntimeError("Native training finished without all expected checkpoints")
+            notify(f"Fitting the diameter estimator for {export}.")
             # Regression extracts styles on larger 512-pixel crops and no longer needs the segmentation optimizer.
             optimizer = None
-            model.net.load_state_dict(torch.load(out / "best.pt", map_location="cpu", weights_only=True))
-            params = train.train_size(model.net, str(work / "best.pt"), train_files=[f["image"] for f in training],
-                                      train_labels_files=[f["flow"] for f in training], load_files=False,
+            model.net.load_state_dict(torch.load(out / export, map_location="cpu", weights_only=True))
+            params = train.train_size(model.net, str(work / export), **inputs, load_files=False,
                                       normalize=False, min_train_masks=0, batch_size=1 if device.type == "cpu" else batch)
             if not all(np.isfinite(params[key]).all() for key in ("A", "smean", "diam_mean", "ymean")):
                 raise ValueError("The fitted diameter estimator contains non-finite coefficients.")
             check()
-            os.replace(work / "best.pt_size.npy", out / "best.pt_size.npy")
+            os.replace(work / (export+"_size.npy"), out / (export+"_size.npy"))
         status("complete")
-        return str(out / "best.pt")
+        return str(out / export)
     except Cancelled:
         status("cancelled")
         task.cancel()
@@ -384,3 +432,5 @@ def train_model(config, output_dir, task, sources=None, request_dir=None):
         raise
     finally:
         schedule.close()
+        from jdll_roi import open_index
+        open_index.cache_clear()

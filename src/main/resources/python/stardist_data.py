@@ -4,6 +4,7 @@ import atexit
 import hashlib
 import math
 import os
+import random
 import shutil
 import tempfile
 import threading
@@ -11,6 +12,22 @@ from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
+
+
+def automatic_pairs(pairs, has_foreground, fraction):
+    """Keep the original sources together until the low-data planner measures their scale."""
+    if not pairs:
+        raise ValueError("No matching StarDist image-mask pairs were found.")
+    if len(pairs) <= 5:
+        return pairs, []
+    positives = [p for p in pairs if has_foreground(p)]
+    if len(positives) <= 5:
+        return pairs, []
+    random.Random(42).shuffle(positives)
+    count = min(len(positives) - 1, max(1, round(len(pairs) * fraction)))
+    validation = positives[:count]
+    held = set(validation)
+    return [p for p in pairs if p not in held], validation
 
 
 def available_memory():
@@ -26,7 +43,11 @@ def available_memory():
         try:
             available = int(os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'))
         except (AttributeError, OSError, ValueError):
-            return None
+            try:
+                import psutil
+                available = psutil.virtual_memory().available
+            except (ImportError, OSError):
+                return None
     for root, limit_name, usage_name in (
             ('/sys/fs/cgroup', 'memory.max', 'memory.current'),
             ('/sys/fs/cgroup/memory', 'memory.limit_in_bytes', 'memory.usage_in_bytes')):
@@ -174,6 +195,10 @@ class DatasetStore:
         self.sources = {}
         self.mapped = {}
         self.regions = {}
+        self.pinned = None
+        from jdll_roi.cache import ChunkCache
+        self.tiles = ChunkCache()
+        self.full_backings = {}
         self.reader_notices = set()
         atexit.register(self.close)
 
@@ -187,6 +212,9 @@ class DatasetStore:
     def read_tiff_region(self, path, selection):
         from tifffile import TiffFile
         self.check()
+        key = str(path)
+        if key in self.full_backings:
+            return np.asarray(np.load(self.full_backings[key], mmap_mode="r")[selection])
         with TiffFile(path) as tif:
             series = tif.series[0]
             try:
@@ -206,12 +234,45 @@ class DatasetStore:
                 available = available_memory()
                 if available is not None and size > available * 0.4:
                     raise MemoryError('Full TIFF decoding exceeds the available memory budget: ' + str(path))
+                if self.pinned is not None and key not in self.pinned:
+                    with self.lock:
+                        if key not in self.full_backings:
+                            self.full_backings[key] = self.save_decoded(key, size, lambda: series.asarray(maxworkers=1))
+                        return np.asarray(np.load(self.full_backings[key], mmap_mode="r")[selection])
                 return series.asarray(maxworkers=1)[selection]
             else:
                 try:
-                    return np.asarray(array[selection])
+                    with self.lock:
+                        if self.pinned is not None:
+                            return self.tiles.region(key, array, selection, self.budget - self.bytes)
+                        return np.asarray(array[selection])
                 finally:
                     store.close()
+
+    def save_decoded(self, key, size, decode):
+        free = shutil.disk_usage(self.directory).free
+        if free < size + 4096:
+            raise OSError(f"{key} needs {size} bytes for decoded storage. {free} bytes are free on {self.directory.anchor}.")
+        name = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        path = self.directory / (name + ".npy")
+        np.save(path, decode(), allow_pickle=False)
+        return path
+
+    def plan_reads(self, reads):
+        """Maximize the expected crop reads served by whole compressed image copies."""
+        from jdll_roi.cache import choose
+        entries = []
+        for source, count in reads.items():
+            path = str(source.image)
+            array = self.raw(source, False)
+            if (path, False) not in self.mapped:
+                entries.append((path, array.nbytes, count))
+        self.pinned = choose(entries, self.budget)
+        self.cache.clear()
+        self.bytes = 0
+        for source in reads:
+            if str(source.image) in self.pinned:
+                self.raw(source, False)
 
     def remember_mapping(self, key, array):
         base = array
@@ -236,7 +297,7 @@ class DatasetStore:
             raise MemoryError('Decoding %s requires too much memory. Export it as a tiled or uncompressed TIFF.' % path)
 
     def raw(self, source, mask):
-        if mask and Path(source.mask).suffix.lower() == ".jroi":
+        if mask and Path(source.mask).suffix.lower() in {".jroi", ".jref"}:
             from jdll_roi import open_index
 
             index = open_index(source.mask)
@@ -266,7 +327,12 @@ class DatasetStore:
                 self.remember_mapping(key, array)
             # Keep small sources fast; large TIFFs remain region-readable and
             # NumPy/uncompressed TIFF mappings continue to reference the originals.
-            if array.nbytes <= self.budget:
+            if self.pinned is not None and key not in self.mapped and not isinstance(array, RegionArray) and key[0] not in self.pinned:
+                filename = self.save_decoded(key[0], array.nbytes, lambda: array)
+                self.remember_mapping(key, np.load(filename, mmap_mode="r"))
+                return self.open_mapping(key)
+            resident = self.pinned is None or (not mask and key[0] in self.pinned)
+            if resident and array.nbytes <= self.budget:
                 while self.cache and self.bytes + array.nbytes > self.budget:
                     _, old = self.cache.popitem(last=False)
                     self.bytes -= old.nbytes
@@ -274,6 +340,7 @@ class DatasetStore:
                 array.flags.writeable = False
                 self.cache[key] = array
                 self.bytes += array.nbytes
+                self.tiles.trim(self.budget - self.bytes)
             return array
 
     def pairs(self, pairs):
@@ -299,7 +366,7 @@ class DatasetStore:
                                  in zip(saved['ids'], saved['counts'], saved['low'], saved['high'])},
                                  foreground=saved['foreground'])
             else:
-                if Path(source.mask).suffix.lower() == ".jroi":
+                if Path(source.mask).suffix.lower() in {".jroi", ".jref"}:
                     from jdll_roi import open_index
 
                     index = open_index(source.mask)
@@ -338,6 +405,11 @@ class DatasetStore:
             self.sources.clear()
             self.mapped.clear()
             self.regions.clear()
+            self.full_backings.clear()
+            self.tiles.trim(0)
+            import sys
+            if "jdll_roi" in sys.modules:
+                sys.modules["jdll_roi"].open_index.cache_clear()
             shutil.rmtree(self.directory, ignore_errors=True)
 
     def spatial_split(self, images, labels, patch, fraction):
@@ -348,7 +420,7 @@ class DatasetStore:
                              'at this patch size. Supply another image/volume or use a smaller preset.')
         mask = source.raw(True)
         for axis in sorted(eligible, key=lambda i: source.shape[i] / patch[i], reverse=True):
-            if Path(source.mask).suffix.lower() == ".jroi":
+            if Path(source.mask).suffix.lower() in {".jroi", ".jref"}:
                 from jdll_roi import open_index
                 from jdll_training_continuation import indexed_holdout
 
@@ -535,7 +607,9 @@ class LazyArray:
 
 
 def statistics(label):
-    return label.analysis if isinstance(label, LazyArray) else mask_statistics(label)
+    if isinstance(label, np.ndarray):
+        return mask_statistics(label)
+    return label.analysis if hasattr(type(label), "analysis") else mask_statistics(label)
 
 
 def median_object_extents(labels, maximum=8192):
@@ -575,10 +649,12 @@ def fingerprint(images, labels):
     result = []
     for image, label in zip(images, labels):
         item = {'shape': list(label.shape)}
-        if isinstance(label, LazyArray):
+        if hasattr(label,"source"):
             item['region'] = getattr(label.source, 'bounds', None)
+            if hasattr(label,"grid"):
+                item.update(origin=list(map(int,label.origin)), model_grid=list(map(int,label.grid.shape)))
             for key, path in [('image', label.source.image), ('mask', label.source.mask)]:
-                if path.suffix.lower() == ".jroi":
+                if path.suffix.lower() in {".jroi", ".jref"}:
                     from jdll_roi import annotation_source
 
                     path=annotation_source(path)

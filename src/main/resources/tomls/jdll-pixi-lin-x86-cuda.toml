@@ -32,9 +32,9 @@ torchvision = { version = "==0.19.1", index = "https://download.pytorch.org/whl/
 # All five PyTorch backends share NumPy 2 and one headless cv2 implementation.
 [feature.core.pypi-dependencies]
 numpy = "==2.0.2"
-jdll-unet = { git = "https://github.com/carlosuc3m/jdll-unet.git", rev = "a72c8d0cd4e0781d6af371a85a3d43e2ba75c193", extras = ["region-reading"] }
+jdll-unet = { git = "https://github.com/carlosuc3m/jdll-unet.git", rev = "3a9c74dfc49584868e8cd22ebb318e2953fbd528", extras = ["region-reading"] }
 jdll-denoise = { git = "https://github.com/carlosuc3m/jdll-denoise.git", rev = "e502bbfd4865f08d1a0b6cba41aab1865f596d61", extras = ["bm"] }
-cellpose = { git = "https://github.com/carlosuc3m/cellpose.git", rev = "c1c118080909c17d3ed05b60260c39b666e6ce4a" }
+cellpose = { git = "https://github.com/carlosuc3m/cellpose.git", rev = "03c6454ffd5f3f94fde8f681b177046fd277a4b1" }
 ultralytics-opencv-headless = "==8.4.40"
 opencv-python-headless = "==4.11.0.86"
 imagecodecs = "==2025.3.30"
@@ -43,7 +43,7 @@ zarr = "==2.18.7"
 bm3d = "==4.0.3"
 bm4d = "==4.2.5"
 
-jdll-cross-goose = { git = "https://github.com/carlosuc3m/jdll-cross-goose.git", rev = "ad417823ebbb5c0f804b34983abea0ce93769b9a" }
+jdll-cross-goose = { git = "https://github.com/carlosuc3m/jdll-cross-goose.git", rev = "8016208e2f5ac5766b6d81bcd71b03b812a4f149" }
 lightning = "==2.5.0"
 pytorch-lightning = "==2.5.0"
 torchmetrics = "==1.4.3"

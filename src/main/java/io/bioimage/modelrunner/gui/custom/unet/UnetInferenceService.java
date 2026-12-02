@@ -59,6 +59,13 @@ public class UnetInferenceService implements DenseSegmentationInferenceService {
         return model.isVolumeModel() ? Kind.SEMANTIC_VOLUME : Kind.SEMANTIC_PLANES;
     }
     private Rectangle2D.Double objectReference;
+    private io.bioimage.modelrunner.gui.custom.ImageCalibration measuredSpacing;
+    private java.io.File sourceFile;
+
+    @Override public void setCalibration(io.bioimage.modelrunner.gui.custom.ImageCalibration size, java.io.File file) {
+        measuredSpacing = size;
+        sourceFile = file;
+    }
     private IntFunction<Rectangle2D.Double> objectSizeByTime;
     private Consumer<InferenceProgress> progressConsumer;
     private volatile boolean cancelled;
@@ -242,6 +249,7 @@ public class UnetInferenceService implements DenseSegmentationInferenceService {
         if (model == null) {
             return;
         }
+        model.setCalibration(measuredSpacing, sourceFile);
         if (objectReference == null || objectReference.width <= 0.0 || objectReference.height <= 0.0) {
             model.setObjectSize(null);
             return;
@@ -249,10 +257,8 @@ public class UnetInferenceService implements DenseSegmentationInferenceService {
         if ("instance_friendly".equals(model.getTask())) {
             double area = objectReference.width * objectReference.height;
             model.setObjectSize(2.0 * Math.sqrt(area / Math.PI));
-        } else if (!"3d".equals(model.getDimensions())) {
-            model.setObjectSize(objectReference.width * objectReference.height);
         } else {
-            model.setObjectSize(null);
+            model.setObjectSize(objectReference.width * objectReference.height);
         }
     }
 

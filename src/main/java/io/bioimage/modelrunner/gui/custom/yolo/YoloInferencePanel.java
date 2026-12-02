@@ -125,7 +125,10 @@ public class YoloInferencePanel extends JPanel {
         thresholdSlider.getSlider().setOpaque(false);
         drawButton.setMargin(new java.awt.Insets(1, 6, 1, 6));
         refreshButton.setMargin(new java.awt.Insets(1, 4, 1, 4));
-        drawButton.addActionListener(e -> setDrawModeEnabled(!drawButton.isSelected()));
+        drawButton.addActionListener(e -> {
+            setDrawModeEnabled(!drawButton.isSelected());
+            if (imageDisplayPanel.isDrawEnabled()) imageDisplayPanel.showCalibrationHint();
+        });
         refreshButton.addActionListener(e -> imageDisplayPanel.clearBoxes());
         refreshButton.setToolTipText("Clear the shared size, or remove this image's exception and use the shared size.");
         imageSourcePanel.getOpenImagesComboBox().addActionListener(e -> updateImageActionState());

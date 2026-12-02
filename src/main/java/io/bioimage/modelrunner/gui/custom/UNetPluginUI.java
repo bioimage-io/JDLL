@@ -148,6 +148,13 @@ public class UNetPluginUI extends UnetGUI implements ActionListener {
         String modelsDir = consumer == null ? null : consumer.getModelsDir();
         LinkedHashMap<String, String> modelEntries = backend.buildModelEntries(modelsDir);
         this.inferencePanel.getModelSelectionPanel().setModels(modelEntries);
+        if (inferenceService instanceof io.bioimage.modelrunner.gui.custom.unet.UnetInferenceService) {
+            Runnable refreshCalibration = () -> inferencePanel.getImageDisplayPanel().setCalibratedModel(
+                    io.bioimage.modelrunner.model.special.unet.Unet.hasEffectiveCalibration(
+                            inferencePanel.getModelSelectionPanel().getSelectedModelValue()));
+            inferencePanel.getModelSelectionPanel().getModelComboBox().addActionListener(e -> refreshCalibration.run());
+            refreshCalibration.run();
+        }
         this.trainPanel.setBaseModels(modelEntries);
         backend.configureTrainingPanel(this.trainPanel, modelsDir);
 
@@ -632,6 +639,7 @@ public class UNetPluginUI extends UnetGUI implements ActionListener {
             return;
         }
         RandomAccessibleInterval<T> rai = consumer.convertIntoRai(selected);
+        inferenceService.setCalibration(consumer.getImageCalibration(selected), null);
         inferenceService.setObjectSizeByTime(inferenceSizeHints.forImage(null));
         Consumer<String> logConsumer = str -> SwingUtilities.invokeLater(() ->
                 UNetPluginUI.this.inferencePanel.getLogPanel().appendHtml(str));
@@ -679,6 +687,7 @@ public class UNetPluginUI extends UnetGUI implements ActionListener {
                 final boolean[] emittedPatchProgress = new boolean[] {false};
                 try {
                     RandomAccessibleInterval<T> rai = readImageFileAsRai(imageFile);
+                    inferenceService.setCalibration(null, imageFile);
                     inferenceService.setObjectSizeByTime(inferenceSizeHints.forImage(imageFile));
                     List<Tensor<T>> outputs = inferenceService.runWithProgress(modelPath, rai, progress -> {
                         if (progress == null) {

@@ -19,13 +19,22 @@ public final class TrainingSplit {
     private boolean reuseSpatial;
     public File spatialSource() { return spatialSource; }
 
-    Path annotationCache() {
+    public boolean hasSavedSpatialSplit() throws IOException {
+        if (previous == null) return false;
+        Path file = previous.directory.resolve("split.json");
+        if (!Files.isRegularFile(file)) return false;
+        JsonArray regions = JsonParser.parseString(Files.readString(file)).getAsJsonObject().getAsJsonArray("spatial");
+        return regions != null && regions.size() > 0;
+    }
+
+    public Path annotationCache() {
         return output.resolve(".annotation_cache");
     }
 
     public TrainingSplit(File root, File output, String base, Consumer<String> log) {
         this.root = root.toPath().toAbsolutePath().normalize();
         this.output = output.toPath().toAbsolutePath();
+        AnnotationCache.recoverFamily(this.output.getParent());
         this.previous = TrainingContinuation.find(base);
         this.log = log;
     }
@@ -100,9 +109,18 @@ public final class TrainingSplit {
             if (retained.isEmpty() && val.size() > 1) retained.add(val.remove(val.size()-1));
             train.clear();
             train.addAll(retained);
+            // An empty mask in the unsplit collection has no reviewed-negative
+            // designation. Keep it available for ordinary training sampling.
+            for (Iterator<T> items = val.iterator(); items.hasNext();) {
+                T item = items.next();
+                if (!positive.test(item)) {
+                    train.add(item);
+                    items.remove();
+                }
+            }
             changed = true;
         }
-        if (spatial.size() == 0 && !val.isEmpty() && val.stream().noneMatch(positive)) {
+        if (spatial.size() == 0 && (automatic && changed || !val.isEmpty()) && val.stream().noneMatch(positive)) {
             T candidate = train.stream().filter(positive)
                     .min(Comparator.comparing(item -> known.containsKey(key.apply(item)))).orElse(null);
             if (candidate == null)

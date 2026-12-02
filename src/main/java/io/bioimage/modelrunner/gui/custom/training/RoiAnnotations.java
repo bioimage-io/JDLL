@@ -147,10 +147,19 @@ public final class RoiAnnotations {
      * complete.
      */
     public Path write(Path directory, File source) throws IOException {
-        Files.createDirectories(directory);
-        Path temp = Files.createTempFile(directory, "labels-", ".tmp");
-        Path target = temp.resolveSibling(temp.getFileName().toString().replace(".tmp", ".jroi"));
-        List<Region> selected = eligible(false);
+        return write(directory, source, null, detection);
+    }
+
+    public Path write(AnnotationCache cache, File source) throws IOException {
+        return write(cache.directory(), source, cache, detection);
+    }
+
+    public Path writeDetectionGeometry(AnnotationCache cache, File source) throws IOException {
+        return write(cache.directory(),source,cache,true);
+    }
+
+    private Path write(Path directory, File source, AnnotationCache cache, boolean detection) throws IOException {
+        List<Region> selected = eligible(detection);
         Map<String, Object> header = new LinkedHashMap<>();
         header.put(
                 "shape", depth == 1 ? new int[] {height, width} : new int[] {depth, height, width});
@@ -166,50 +175,64 @@ public final class RoiAnnotations {
         }
         header.put("objects", objects);
         byte[] json = new Gson().toJson(header).getBytes(StandardCharsets.UTF_8);
+        long count = selected.stream().mapToLong(r -> r.size / 4).sum();
+        long bytes = 12L + json.length + 28L * count + 4L * (1L + (long) height * depth);
+        if (cache != null) {
+            long bookkeeping = 12L * (selected.size() + 1);
+            Path reference = cache.store(bytes, bookkeeping, out -> encode(out, selected, json));
+            if (reference != null) return reference;
+        }
+        Files.createDirectories(directory);
+        Path temp = Files.createTempFile(directory, "labels-", ".tmp");
+        Path target = temp.resolveSibling(temp.getFileName().toString().replace(".tmp", ".jroi"));
         try {
             try (DataOutputStream out =
                     new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(temp)))) {
-                out.writeBytes("JDROI001");
-                out.writeInt(json.length);
-                out.write(json);
-                int[] offsets = new int[Math.addExact(Math.multiplyExact(height, depth), 1)];
-                int id = 0;
-                for (Region r : selected) {
-                    id++;
-                    for (int i = 0; i < r.size; i += 4) {
-                        offsets[r.runs[i] * height + r.runs[i + 1] + 1]++;
-                        for (int k = 0; k < 4; k++)
-                            out.writeInt(Integer.reverseBytes(r.runs[i + k]));
-                        out.writeInt(Integer.reverseBytes(id));
-                    }
-                }
-                for (int i = 1; i < offsets.length; i++)
-                    offsets[i] = Math.addExact(offsets[i], offsets[i - 1]);
-                for (int value : offsets) out.writeInt(Integer.reverseBytes(value));
-                int total = offsets[offsets.length - 1], index = 0;
-                int[] cursors = offsets.clone(), ends = new int[total];
-                long[] ordered = new long[total];
-                for (Region r : selected)
-                    for (int i = 0; i < r.size; i += 4) {
-                        int row = r.runs[i] * height + r.runs[i + 1];
-                        ordered[cursors[row]++] = ((long) r.runs[i + 2] << 32) | index;
-                        ends[index++] = r.runs[i + 3];
-                    }
-                for (int row = 0; row + 1 < offsets.length; row++) {
-                    Arrays.sort(ordered, offsets[row], offsets[row + 1]);
-                    int maximum = 0;
-                    for (int pos = offsets[row]; pos < offsets[row + 1]; pos++) {
-                        int run = (int) ordered[pos];
-                        maximum = Math.max(maximum, ends[run]);
-                        out.writeInt(Integer.reverseBytes(run));
-                        out.writeInt(Integer.reverseBytes(maximum));
-                    }
-                }
+                encode(out, selected, json);
             }
             Files.move(temp, target);
             return target;
         } finally {
             Files.deleteIfExists(temp);
+        }
+    }
+
+    private void encode(DataOutputStream out, List<Region> selected, byte[] json) throws IOException {
+        out.writeBytes("JDROI001");
+        out.writeInt(json.length);
+        out.write(json);
+        int[] offsets = new int[Math.addExact(Math.multiplyExact(height, depth), 1)];
+        int id = 0;
+        for (Region r : selected) {
+            id++;
+            for (int i = 0; i < r.size; i += 4) {
+                offsets[r.runs[i] * height + r.runs[i + 1] + 1]++;
+                for (int k = 0; k < 4; k++)
+                    out.writeInt(Integer.reverseBytes(r.runs[i + k]));
+                out.writeInt(Integer.reverseBytes(id));
+            }
+        }
+        for (int i = 1; i < offsets.length; i++)
+            offsets[i] = Math.addExact(offsets[i], offsets[i - 1]);
+        for (int value : offsets) out.writeInt(Integer.reverseBytes(value));
+        int total = offsets[offsets.length - 1], index = 0;
+        int[] cursors = offsets.clone(), ends = new int[total];
+        long[] ordered = new long[total];
+        for (Region r : selected)
+            for (int i = 0; i < r.size; i += 4) {
+                int row = r.runs[i] * height + r.runs[i + 1];
+                ordered[cursors[row]++] = ((long) r.runs[i + 2] << 32) | index;
+                ends[index++] = r.runs[i + 3];
+            }
+        for (int row = 0; row + 1 < offsets.length; row++) {
+            Arrays.sort(ordered, offsets[row], offsets[row + 1]);
+            int maximum = 0;
+            for (int pos = offsets[row]; pos < offsets[row + 1]; pos++) {
+                int run = (int) ordered[pos];
+                maximum = Math.max(maximum, ends[run]);
+                out.writeInt(Integer.reverseBytes(run));
+                out.writeInt(Integer.reverseBytes(maximum));
+            }
         }
     }
 }

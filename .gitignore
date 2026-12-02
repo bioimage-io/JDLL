@@ -21,5 +21,5 @@ prep.sh
 /docs/appose/
 /paper_draft
 
-# Python bytecode from installation CI helpers.
-.github/scripts/__pycache__/
+# Python bytecode from the workflow adapters, tests and installation helpers.
+__pycache__/

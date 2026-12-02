@@ -91,53 +91,54 @@ public class StardistTrainingService {
             Consumer<String> logConsumer, Consumer<Map<String, Object>> validationConsumer)
             throws IOException, ExecutionException, InterruptedException, BuildException, TaskException {
         validate(config);
-        PreparedDataset dataset = SegmentationDatasetPreparer.prepare(config.getDatasetPath(), config.getModelName(),
+        try (PreparedDataset dataset = SegmentationDatasetPreparer.prepare(config.getDatasetPath(), config.getModelName(),
                 config.getModelsDir(), config.getValidFraction(), SegmentationDatasetPreparer.Framework.STARDIST,
                 logConsumer, new io.bioimage.modelrunner.gui.custom.training.TrainingSplit(
                         new File(config.getDatasetPath()), new File(config.getOutputModelDir()),
-                        config.isFineTune() ? config.getBaseModelPath() : null, logConsumer));
-        File datasetRoot = dataset.getDatasetRoot();
+                        config.isFineTune() ? config.getBaseModelPath() : null, logConsumer))) {
+            File datasetRoot = dataset.getDatasetRoot();
 
-        installer.installEnvironment(logConsumer);
+            installer.installEnvironment(logConsumer);
 
-        Map<String, Object> trainingConfig =
-                new LinkedHashMap<String, Object>(StarDist.defaultTrainingConfig(config.getEpochs()));
-        if (config.isFineTune()) {
-            if (!installer.isModelInstalled(config.getBaseModelPath())) {
-                installer.installModelWeights(config.getBaseModelPath(), logConsumer);
+            Map<String, Object> trainingConfig =
+                    new LinkedHashMap<String, Object>(StarDist.defaultTrainingConfig(config.getEpochs()));
+            if (config.isFineTune()) {
+                if (!installer.isModelInstalled(config.getBaseModelPath())) {
+                    installer.installModelWeights(config.getBaseModelPath(), logConsumer);
+                }
+                FineTuneSource source = StardistModelRegistry.resolveFineTuneSource(config.getBaseModelPath());
+                int datasetDimensions = dataset.getDimensionality().getDimensions();
+                if (source == null || StardistModelRegistry.configDimensions(source.getConfig()) != datasetDimensions) {
+                    throw new IllegalArgumentException("The selected StarDist fine-tuning model requires "
+                            + "compatible HDF5 weights and a " + datasetDimensions + "D config.json.");
+                }
+                prepareFineTuning(trainingConfig, config, source, dataset, logConsumer);
+            } else {
+                if (StardistModelRegistry.isArchitecture3D(config.getScratchArchitecture()) != dataset.is3D()) {
+                    throw new IllegalArgumentException("The selected StarDist architecture does not match the "
+                            + dataset.getDimensionality().getDimensions() + "D dataset.");
+                }
+                applyArchitectureDefaults(trainingConfig, config.getScratchArchitecture());
             }
-            FineTuneSource source = StardistModelRegistry.resolveFineTuneSource(config.getBaseModelPath());
-            int datasetDimensions = dataset.getDimensionality().getDimensions();
-            if (source == null || StardistModelRegistry.configDimensions(source.getConfig()) != datasetDimensions) {
-                throw new IllegalArgumentException("The selected StarDist fine-tuning model requires "
-                        + "compatible HDF5 weights and a " + datasetDimensions + "D config.json.");
+            applyDimensionalityDefaults(trainingConfig, dataset.getDimensionality());
+            trainingConfig.put("train_epochs", config.getEpochs());
+            File cancelFile = beginCancelSignal();
+            try (ValidationRequests requests = new ValidationRequests()) {
+                synchronized (this) { validationRequests = requests; }
+                trainingConfig.put("_jdll_spatial_source", dataset.getSpatialSource());
+                trainingConfig.put("_jdll_source_root", new File(config.getDatasetPath()).getAbsolutePath());
+                trainingConfig.put("_jdll_full_validation_request", requests.getDirectory());
+                StarDist.train(datasetRoot.getAbsolutePath(), null,
+                        config.getOutputModelDir(), config.getDevice(), dataset.getImageChannels(),
+                        config.getLabelColorMode(), config.getValidFraction(), trainingConfig,
+                        progressConsumer, previewConsumer, logConsumer, cancelFile.getAbsolutePath(), this::setRunningPython,
+                        event -> {
+                            requests.accept(event);
+                            if (validationConsumer != null) validationConsumer.accept(event);
+                        });
+            } finally {
+                finishCancelSignal(cancelFile);
             }
-            prepareFineTuning(trainingConfig, config, source, dataset, logConsumer);
-        } else {
-            if (StardistModelRegistry.isArchitecture3D(config.getScratchArchitecture()) != dataset.is3D()) {
-                throw new IllegalArgumentException("The selected StarDist architecture does not match the "
-                        + dataset.getDimensionality().getDimensions() + "D dataset.");
-            }
-            applyArchitectureDefaults(trainingConfig, config.getScratchArchitecture());
-        }
-        applyDimensionalityDefaults(trainingConfig, dataset.getDimensionality());
-        trainingConfig.put("train_epochs", config.getEpochs());
-        File cancelFile = beginCancelSignal();
-        try (ValidationRequests requests = new ValidationRequests()) {
-            synchronized (this) { validationRequests = requests; }
-            trainingConfig.put("_jdll_spatial_source", dataset.getSpatialSource());
-            trainingConfig.put("_jdll_source_root", new File(config.getDatasetPath()).getAbsolutePath());
-            trainingConfig.put("_jdll_full_validation_request", requests.getDirectory());
-            StarDist.train(datasetRoot.getAbsolutePath(), null,
-                    config.getOutputModelDir(), config.getDevice(), dataset.getImageChannels(),
-                    config.getLabelColorMode(), config.getValidFraction(), trainingConfig,
-                    progressConsumer, previewConsumer, logConsumer, cancelFile.getAbsolutePath(), this::setRunningPython,
-                    event -> {
-                        requests.accept(event);
-                        if (validationConsumer != null) validationConsumer.accept(event);
-                    });
-        } finally {
-            finishCancelSignal(cancelFile);
         }
     }
 

@@ -19,7 +19,7 @@ pip = "*"
 
 [pypi-dependencies]
 # Pin backend APIs; update these revisions together in all biapy manifests.
-jdll-unet = { git = "https://github.com/carlosuc3m/jdll-unet.git", rev = "a72c8d0cd4e0781d6af371a85a3d43e2ba75c193", extras = ["region-reading"] }
+jdll-unet = { git = "https://github.com/carlosuc3m/jdll-unet.git", rev = "3a9c74dfc49584868e8cd22ebb318e2953fbd528", extras = ["region-reading"] }
 jdll-denoise = { git = "https://github.com/carlosuc3m/jdll-denoise.git", rev = "e502bbfd4865f08d1a0b6cba41aab1865f596d61", extras = ["bm"] }
 timm = "==1.0.14"
 pytorch-msssim = "==1.0.0"

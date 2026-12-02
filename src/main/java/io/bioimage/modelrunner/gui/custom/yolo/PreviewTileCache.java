@@ -39,6 +39,7 @@ final class PreviewTileCache implements AutoCloseable {
 
     PreviewTileCache(PreviewReader reader) { this.reader = reader; }
     PreviewReader.Info info() { return reader.info(); }
+    io.bioimage.modelrunner.gui.custom.ImageCalibration calibration() { return reader.calibration(); }
 
     BufferedImage render(int z, int t, Rectangle2D.Double region, int width, int height,
             BooleanSupplier abort) throws IOException {

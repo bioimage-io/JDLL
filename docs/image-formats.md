@@ -39,6 +39,13 @@ float statistics use the current input image's range, resolved before tiling.
 
 ## Dense Segmentation Training
 
+U-Net and Cross-GOOSE default to `empty_patch_fraction: "auto"`. In ordinary
+training runs, one draw in twenty samples a random crop that may contain only
+background. A crowded field can still supply foreground on that draw. The
+automatic allowance is disabled for a shared-image spatial holdout. Validation
+uses its own sampling plan. An explicit numeric fraction retains the existing
+quota behavior, including zero to disable the quota.
+
 StarDist, UNet and Cross-GOOSE accept `.npy` images and label masks in the same
 paired folder layouts as their raster inputs. NumPy and TIFF/PNG can be mixed
 within a dataset or an image/mask pair. Layout normalization links source files;

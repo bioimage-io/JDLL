@@ -629,6 +629,9 @@ public class Yolo extends DLModelPytorchProtected {
 				+ "from ultralytics.utils import LOGGER" + nl
 				 + TrainingCodeUtils.pythonModule("jdll_training_continuation", "python/training_continuation.py")
                 + TrainingCodeUtils.pythonModule("jdll_yolo_continuation", "python/yolo_continuation.py")
+                + TrainingCodeUtils.pythonModule("annotation_windows", "python/annotation_windows.py")
+                + TrainingCodeUtils.pythonModule("yolo_windows", "python/yolo_windows.py")
+                + TrainingCodeUtils.pythonModule("yolo_window_loss", "python/yolo_window_loss.py")
                 + TrainingCodeUtils.pythonModule("jdll_yolo_data", "python/yolo_data.py")
 				+ "model_source = r'" + TrainingCodeUtils.py(modelSource) + "'" + nl
 				+ "dataset_yaml = r'" + TrainingCodeUtils.py(new File(datasetYamlPath).getAbsolutePath()) + "'" + nl
@@ -662,7 +665,7 @@ public class Yolo extends DLModelPytorchProtected {
                 + "  if attempt > 1 and index.exists():" + nl
                 + "    if jdll_training_continuation.read_json(index).get('checkpoints'): raise RuntimeError('Memory exhausted after a validated epoch. Continue from the saved checkpoint.')" + nl
                 + "    index.unlink()" + nl
-                + "  run = jdll_training_continuation.TrainingRun(run_output, epochs, model_source, train_options.pop('jdll_legacy', None))" + nl
+                + "  run = jdll_training_continuation.TrainingRun(run_output, epochs, model_source, train_options.pop('jdll_legacy', None), report=lambda msg: task.update(message=msg))" + nl
                 + "  run.info['dataset'] = train_options.pop('jdll_dataset_path', dataset_yaml)" + nl
                 + "  signature = run_dir_path / 'validation.sha256'" + nl
                 + "  if signature.exists(): run.info['validation'] = signature.read_text()" + nl
@@ -761,6 +764,10 @@ public class Yolo extends DLModelPytorchProtected {
 				+ "    state['best_metrics'] = dict(metrics)" + nl
 				+ "  info = {'type': 'progress', 'epoch': epoch, 'epoch_complete': True, 'step': state['step'], 'total_epochs': epochs, 'total_steps': state.get('total_steps', 0), 'losses': _losses(trainer), 'metrics': metrics, 'resolved_batch': state.get('resolved_batch'), 'resolved_device': state.get('resolved_device')}" + nl
 				+ "  _task_update(message='YOLO training epoch %d/%d' % (epoch, epochs), current=state['step'], maximum=state.get('total_steps', 0), info=info)" + nl
+                + "  if getattr(trainer, 'jdll_train_only', False) and preview_sample_count > 0 and _capture_epoch(epoch):" + nl
+                + "    from yolo_windows import training_preview" + nl
+                + "    path = training_preview(trainer, preview_dir, epoch, preview_sample_count, preview_confidence, trainer.jdll_sources.check)" + nl
+                + "    _task_update(message='YOLO training preview epoch %d' % epoch, current=epoch, maximum=epochs, info={'type':'preview','epoch':epoch,'preview_path':path,'scope':'training'})" + nl
 				+ "def _capture_epoch(epoch):" + nl
 				+ "  return epoch % preview_epoch_period == 0 or epoch == epochs" + nl
 				+ "def _prepare_preview_epoch(trainer):" + nl
@@ -864,7 +871,7 @@ public class Yolo extends DLModelPytorchProtected {
 					+ "    _task_update(message='Overwriting YOLO best checkpoint during training: ' + pre_best, info={'type': 'checkpoint', 'kind': 'best', 'path': pre_best, 'overwrite': True})" + nl
 					+ "  train_args = dict(train_options)" + nl
 					+ "  jdll_yolo_data.DOCUMENTATION = train_args.pop('jdll_documentation', jdll_yolo_data.DOCUMENTATION)" + nl
-					+ "  train_args['trainer'] = jdll_yolo_data.trainer_class(dataset_yaml, jdll_yolo_data.load_normalization(output_weights), _task_update, _cancel_requested)" + nl
+					+ "  train_args['trainer'] = jdll_yolo_data.trainer_class(dataset_yaml, jdll_yolo_data.load_normalization(output_weights), _task_update, _cancel_requested, run)" + nl
 					+ "  if run: train_args['trainer'] = jdll_yolo_continuation.continuing_trainer(train_args['trainer'], run, _task_update)" + nl
                     + "  train_args.update(data=dataset_yaml, epochs=epochs, imgsz=imgsz, batch=batch_size, project=project, name=run_name, exist_ok=" + pyBool(DEFAULT_TRAIN_EXIST_OK) + ", verbose=" + pyBool(DEFAULT_TRAIN_VERBOSE) + ", plots=" + pyBool(DEFAULT_TRAIN_PLOTS) + ", workers=" + DEFAULT_TRAIN_WORKERS + ", device=train_device)" + nl
 					+ "  with open(yolo_log_path, 'a', encoding='utf-8') as yolo_log, contextlib.redirect_stdout(yolo_log), contextlib.redirect_stderr(yolo_log):" + nl
@@ -877,7 +884,7 @@ public class Yolo extends DLModelPytorchProtected {
 					+ "  last = str(getattr(trainer, 'last', '') if trainer is not None else '')" + nl
 					+ "  if last:" + nl
 					+ "    _task_update(message='YOLO last checkpoint: ' + last, info={'type': 'checkpoint', 'kind': 'last', 'path': last})" + nl
-					+ "  if best:" + nl
+					+ "  if best and os.path.isfile(best):" + nl
 					+ "    _task_update(message='YOLO best checkpoint: ' + best, info={'type': 'checkpoint', 'kind': 'best', 'path': best})" + nl
 					+ "  source = best if best and os.path.isfile(best) else last" + nl
 					+ "  if not source or not os.path.isfile(source):" + nl

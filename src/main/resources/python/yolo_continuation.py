@@ -78,6 +78,8 @@ def continuing_trainer(base, run, notify):
             else:
                 notify(message="Resuming from weights with a fresh optimizer.")
             self.scheduler.last_epoch = self.start_epoch - 1
+            if getattr(self,"jdll_train_only",False):
+                return
             self.fitness = slot.get("score")
             if run.validation_changed or self.fitness is None:
                 self.loss_items = torch.zeros(len(self.loss_names), device=self.device)
@@ -112,7 +114,7 @@ def continuing_trainer(base, run, notify):
             for kind in (("last", "best") if best else ("last",)):
                 path = (run.directory / (run.directory.name + ".pt") if kind == "best" else directory / "last.pt")
                 copy_weights(native, path)
-                run.checkpoint(kind, epoch, path, state, float(self.fitness))
+                run.checkpoint(kind, epoch, path, state, float(self.fitness) if self.fitness is not None else None)
             live = {str(run.directory / item["state"]) for item in run.info["checkpoints"].values()}
             for path in directory.glob("epoch-*.pt"):
                 if str(path) not in live:

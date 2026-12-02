@@ -231,6 +231,7 @@ public class YoloTrainingService {
             throw e;
         } finally {
             finishCancelSignal(cancelFile);
+            if (dataset != null) dataset.close();
             try {
                 results.write(config);
             } catch (IOException e) {

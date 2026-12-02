@@ -101,33 +101,38 @@ public final class CellposeTrainingService {
                     + TrainingCodeUtils.pythonModule("jdll_devices", "python/device_selection.py")
                     + TrainingCodeUtils.pythonModule("jdll_validation_control", "python/validation_control.py")
                     + TrainingCodeUtils.pythonModule("jdll_training_continuation", "python/training_continuation.py")
-                + TrainingCodeUtils.pythonModule("jdll_cellpose_data", "python/cellpose_data.py")
+                    + TrainingCodeUtils.pythonModule("annotation_windows", "python/annotation_windows.py")
+                    + TrainingCodeUtils.pythonModule("cellpose_windows", "python/cellpose_windows.py")
+                    + TrainingCodeUtils.pythonModule("jdll_cellpose_data", "python/cellpose_data.py")
                     + TrainingCodeUtils.pythonModule("jdll_cellpose_training", "python/cellpose_training.py");
             try (Service service = PixiEnvironmentManager.pythonService(
                     PixiEnvironmentManager.openEnvironment(spec, log), init).start()) {
                 checkCancelled();
+                io.bioimage.modelrunner.gui.custom.training.AnnotationCache.recoverFamily(CellposeModels.familyDirectory(modelsDir).toPath());
                 directory = reserve(request.name);
                 if (log != null) log.accept("Training directory: " + directory);
-                Map<String,Object> inputs = new LinkedHashMap<>();
-                inputs.put("config", config);
-                inputs.put("output_dir", directory.getAbsolutePath());
-                inputs.put(
-                        "sources",
-                        SegmentationDatasetPreparer.discoverSourcePairs(
-                                request.dataset, directory.toPath().resolve(".annotation_cache")));
-                inputs.put("request_dir", control.getDirectory());
-                Task active = service.task("task.outputs['weights'] = jdll_cellpose_training.train_model(config, output_dir, task, sources, request_dir)", inputs);
-                active.listen(event -> {
-                    if (event.info != null) control.accept(event.info);
-                    if (listener != null) listener.accept(event);
-                });
-                synchronized (this) { checkCancelled(); task = active; active.start(); }
-                active.waitFor();
-                if (active.status != Service.TaskStatus.COMPLETE) checkCancelled();
-                if (active.status != Service.TaskStatus.COMPLETE)
-                    throw new IOException(active.error == null ? "Cellpose training " + active.status : active.error);
-                CellposeModels.weights(directory);
-                return directory;
+                try (io.bioimage.modelrunner.gui.custom.training.AnnotationCache cache =
+                        new io.bioimage.modelrunner.gui.custom.training.AnnotationCache(directory.toPath().resolve(".annotation_cache"))) {
+                    Map<String,Object> inputs = new LinkedHashMap<>();
+                    inputs.put("config", config);
+                    inputs.put("output_dir", directory.getAbsolutePath());
+                    inputs.put(
+                            "sources",
+                            SegmentationDatasetPreparer.discoverJobSources(request.dataset, cache));
+                    inputs.put("request_dir", control.getDirectory());
+                    Task active = service.task("task.outputs['weights'] = jdll_cellpose_training.train_model(config, output_dir, task, sources, request_dir)", inputs);
+                    active.listen(event -> {
+                        if (event.info != null) control.accept(event.info);
+                        if (listener != null) listener.accept(event);
+                    });
+                    synchronized (this) { checkCancelled(); task = active; active.start(); }
+                    active.waitFor();
+                    if (active.status != Service.TaskStatus.COMPLETE) checkCancelled();
+                    if (active.status != Service.TaskStatus.COMPLETE)
+                        throw new IOException(active.error == null ? "Cellpose training " + active.status : active.error);
+                    CellposeModels.weights(directory);
+                    return directory;
+                }
             } catch (Exception failure) {
                 // The Python handler records ordinary failures. A crashed interpreter cannot do that itself.
                 if (directory != null) {

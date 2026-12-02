@@ -57,6 +57,11 @@ public class StardistInferenceService {
         return model.is3D() ? Kind.INSTANCE_VOLUME : Kind.INSTANCE_PLANES;
     }
     private Rectangle size = null;
+    private io.bioimage.modelrunner.gui.custom.ImageCalibration calibration;
+
+    public void setCalibration(io.bioimage.modelrunner.gui.custom.ImageCalibration calibration) {
+        this.calibration = calibration;
+    }
     private IntFunction<Rectangle2D.Double> objectSizeByTime;
     private Double threshold = null;
     private Consumer<InferenceProgress> progressConsumer;
@@ -144,6 +149,7 @@ public class StardistInferenceService {
             ExecutionException, InterruptedException {
         ensureLoaded(modelPath, normalizeDevice(device), logConsumer, usePatchProgressBar);
         configureProgressLogging(logConsumer, usePatchProgressBar);
+        model.setInputCalibration(calibration);
         model.setObjectSize(size);
         model.setThreshold(threshold);
         return runLoadedModel(rai);
@@ -196,6 +202,7 @@ public class StardistInferenceService {
             throws RunModelException, LoadModelException, BuildException, IOException,
             ExecutionException, InterruptedException {
         ensureLoaded(modelPath, normalizeDevice(device), null, progressConsumer);
+        model.setInputCalibration(calibration);
         model.setObjectSize(size);
         model.setThreshold(threshold);
         return runLoadedModel(rai);

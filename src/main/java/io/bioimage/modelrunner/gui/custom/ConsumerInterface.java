@@ -200,6 +200,8 @@ public abstract class ConsumerInterface {
      * stack. JDLL serializes reads, caches RGB tiles and closes stale sessions off
      * the EDT. Returning null preserves the legacy ImageIO/first-plane fallback.
      */
+    public ImageCalibration getImageCalibration(Object image) { return null; }
+
     public PreviewReader openPreviewReader(File imageFile) throws IOException {
         return null;
     }

@@ -154,6 +154,10 @@
     		<resource>
       			<directory>src/main/resources</directory>
       			<filtering>false</filtering>
+                <excludes>
+                    <exclude>**/__pycache__/**</exclude>
+                    <exclude>**/*.pyc</exclude>
+                </excludes>
     		</resource>
     		<resource>
       			<directory>src/main/resources</directory>
@@ -163,5 +167,17 @@
       			</includes>
     		</resource>
   		</resources>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <configuration>
+                    <excludes>
+                        <exclude>**/__pycache__/**</exclude>
+                        <exclude>**/*.pyc</exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
+        </plugins>
 	</build>
 </project>

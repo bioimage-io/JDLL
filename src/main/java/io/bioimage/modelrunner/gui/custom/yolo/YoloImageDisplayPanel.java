@@ -109,6 +109,21 @@ public class YoloImageDisplayPanel extends JPanel {
     private double zoom = 1.0;
     private boolean expandedToFill;
     private boolean drawEnabled;
+    private boolean calibratedModel, calibrationHint;
+
+    public void setCalibratedModel(boolean calibrated) {
+        calibratedModel = calibrated;
+        calibrationHint = false;
+        repaint();
+    }
+
+    public void showCalibrationHint() {
+        if (calibratedModel && previewSource != null && previewSource.calibration() != null) {
+            showDefaultHint();
+            calibrationHint = true;
+            repaint();
+        }
+    }
     private Rectangle imageDrawArea = new Rectangle();
     private Rectangle currentImageRect = new Rectangle();
     private double panX;
@@ -871,7 +886,10 @@ public class YoloImageDisplayPanel extends JPanel {
             prefix += "Z " + (selectedZ + 1) + "/" + previewSource.depth() + " | ";
         if (previewSource != null && previewSource.frames() > 1)
             prefix += "T " + (selectedTime + 1) + "/" + previewSource.frames() + " | ";
-        return prefix + (title == null ? "" : title);
+        String text = prefix + (title == null ? "" : title);
+        if (calibratedModel && previewSource != null && previewSource.calibration() != null)
+            text += "   " + previewSource.calibration().label(previewSource.depth() > 1);
+        return text;
     }
 
     private void selectPreviewPlane() {
@@ -1038,6 +1056,7 @@ public class YoloImageDisplayPanel extends JPanel {
     }
 
     private void showDefaultHint() {
+        calibrationHint = false;
         hintShownAt = System.currentTimeMillis();
         hintAlpha = 1.0f;
         hintFadeTimer.restart();
@@ -1055,12 +1074,15 @@ public class YoloImageDisplayPanel extends JPanel {
     }
 
     private void showHoverHint() {
+        if (calibrationHint && hintFadeTimer.isRunning()) return;
+        calibrationHint = false;
         hintFadeTimer.stop();
         hintAlpha = 1.0f;
         repaint();
     }
 
     private void hideHint() {
+        calibrationHint = false;
         hintFadeTimer.stop();
         hintAlpha = 0.0f;
         repaint();
@@ -1091,7 +1113,9 @@ public class YoloImageDisplayPanel extends JPanel {
         Font font = overlay.getFont().deriveFont(Font.BOLD, (float) fontSize);
         overlay.setFont(font);
         FontMetrics fm = overlay.getFontMetrics();
-        int textW = Math.max(fm.stringWidth(DEFAULT_HINT_LINE_1), fm.stringWidth(DEFAULT_HINT_LINE_2));
+        String first = calibrationHint ? "Image scale is calibrated." : DEFAULT_HINT_LINE_1;
+        String second = calibrationHint ? "No need to draw." : DEFAULT_HINT_LINE_2;
+        int textW = Math.max(fm.stringWidth(first), fm.stringWidth(second));
         int padX = 16;
         int padY = 10;
         int lineGap = 4;
@@ -1105,9 +1129,9 @@ public class YoloImageDisplayPanel extends JPanel {
         overlay.fillRoundRect(boxX, boxY, boxW, boxH, 14, 14);
         overlay.setColor(new Color(120, 128, 144, 180));
         overlay.drawRoundRect(boxX, boxY, boxW, boxH, 14, 14);
-        overlay.setColor(new Color(70, 78, 98));
-        drawCenteredOverlayLine(overlay, DEFAULT_HINT_LINE_1, boxX, boxY + padY, boxW, lineH);
-        drawCenteredOverlayLine(overlay, DEFAULT_HINT_LINE_2, boxX, boxY + padY + lineH + lineGap, boxW, lineH);
+        overlay.setColor(calibrationHint ? new Color(155, 45, 50) : new Color(70, 78, 98));
+        drawCenteredOverlayLine(overlay, first, boxX, boxY + padY, boxW, lineH);
+        drawCenteredOverlayLine(overlay, second, boxX, boxY + padY + lineH + lineGap, boxW, lineH);
         overlay.dispose();
     }
 
@@ -1518,6 +1542,7 @@ public class YoloImageDisplayPanel extends JPanel {
     }
 
     private interface PreviewSource {
+        default io.bioimage.modelrunner.gui.custom.ImageCalibration calibration() { return null; }
         default int depth() { return 1; }
         default int frames() { return 1; }
         default PreviewSource plane(int z, int t) { return this; }
@@ -1554,6 +1579,7 @@ public class YoloImageDisplayPanel extends JPanel {
         private final int z, t;
         PyramidPreviewSource(PreviewTileCache cache, int z, int t) { this.cache = cache; this.z = z; this.t = t; }
         @Override public int width() { return cache.info().width; }
+        @Override public io.bioimage.modelrunner.gui.custom.ImageCalibration calibration() { return cache.calibration(); }
         @Override public int height() { return cache.info().height; }
         @Override public int depth() { return cache.info().depth; }
         @Override public int frames() { return cache.info().frames; }

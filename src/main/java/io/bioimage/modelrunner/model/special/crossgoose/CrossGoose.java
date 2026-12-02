@@ -282,6 +282,7 @@ public final class CrossGoose extends DLModelPytorchProtected {
                 + TrainingCodeUtils.pytorchMemoryCleanupFunction("_jdll_cleanup_pytorch_memory")
                 + "_jdll_cross_goose_config = json.loads(r'''"
                 + TrainingCodeUtils.toJson(config) + "''')" + nl
+                + TrainingCodeUtils.pythonModule("annotation_windows", "python/annotation_windows.py")
                 + TrainingCodeUtils.pythonModule("jdll_training_continuation", "python/training_continuation.py")
                 + TrainingCodeUtils.pythonModule("validation_control", "python/validation_control.py")
                 + "_jdll_request_dir = _jdll_cross_goose_config.pop('_jdll_validation_requests', None)" + nl

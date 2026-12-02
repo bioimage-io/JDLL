@@ -65,8 +65,21 @@ public class YoloValidationPreviewPanel extends JPanel implements TrainingValida
     private static final String COLOR_SYMBOL = "\u25A0";
     private static final String PREVIOUS_SYMBOL = "\u25C0";
     private static final String NEXT_SYMBOL = "\u25B6";
-    private static final String WAITING_MESSAGE = "Validation examples available after the first epoch finishes";
-    private static final String ERROR_MESSAGE = "Could not load validation preview";
+    private static final String WAITING_MESSAGE = "Examples available after the first epoch finishes";
+    private static final String ERROR_MESSAGE = "Could not load preview";
+    static final String TRAINING_PREVIEW_PROPERTY = "trainingPreview";
+    private boolean trainingPreview;
+
+    protected final void setTrainingPreview(boolean training) {
+        boolean previous = trainingPreview;
+        trainingPreview = training;
+        firePropertyChange(TRAINING_PREVIEW_PROPERTY, previous, training);
+    }
+
+    protected final void readPreviewScope(JsonObject manifest) {
+        setTrainingPreview(manifest.has("scope") && manifest.get("scope").isJsonPrimitive()
+                && "training".equals(manifest.get("scope").getAsString()));
+    }
 
     private final YoloImageDisplayPanel imagePanel = new YoloImageDisplayPanel();
     private final TrainingStatusPanel statusPanel = new TrainingStatusPanel();
@@ -118,6 +131,7 @@ public class YoloValidationPreviewPanel extends JPanel implements TrainingValida
      * Performs clear preview.
      */
     public void clearPreview() {
+        setTrainingPreview(false);
         samples.clear();
         currentImage = null;
         currentPrediction = null;
@@ -145,6 +159,7 @@ public class YoloValidationPreviewPanel extends JPanel implements TrainingValida
         }
         try {
             JsonObject root = readJson(jsonPath.trim());
+            readPreviewScope(root);
             List<PreviewSample> loaded = parseSamples(root);
             String selectedPath = getSelectedImagePath();
             int selectedIndex = currentIndex;

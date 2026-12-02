@@ -28,8 +28,13 @@ public class YoloSpatialContinuationTest {
         Path parent = tmp.newFolder("parent").toPath(), child = tmp.newFolder("child").toPath();
         String left = "0 0.15 0.5 0.10 0.10\n", right = "0 0.90 0.5 0.10 0.10\n";
         writeSample(data.toPath(), "old", left + right);
-        YoloDatasetPreparer.prepareDetailed(data.toString(), "first", models.toString(), 128, null,
-                new TrainingSplit(data, parent.toFile(), null, null));
+        // A saved run from the spatial-cut implementation used before annotation windows.
+        TrainingSplit first = new TrainingSplit(data, parent.toFile(), null, null);
+        File image = data.toPath().resolve("train/images/old.png").toFile();
+        File labels = data.toPath().resolve("train/labels/old.txt").toFile();
+        first.assign(new java.util.ArrayList<>(java.util.List.of(image)), new java.util.ArrayList<>(),
+                f -> f, f -> labels, f -> true, .2, 42);
+        first.recordSpatial(image, labels, new int[][]{{0,100},{0,80}}, new int[][]{{0,100},{80,100}});
         JsonObject original = JsonParser.parseString(Files.readString(parent.resolve("split.json"))).getAsJsonObject();
         Files.createFile(parent.resolve("best.pt"));
         Files.writeString(parent.resolve("continuation.json"), "{\"status\":\"cancelled\",\"epochs\":10,"

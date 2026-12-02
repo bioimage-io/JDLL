@@ -209,6 +209,96 @@ class Sources:
                 array = array[..., ::-1]
             return np.array(array, order='C', copy=True)
 
+    def region_pixels(self, path, low, high, channels):
+        axes, kind = self.info(path)[4:]
+        x,y = low
+        x1,y1 = high
+        if kind == "raster":
+            planned = getattr(self,"planned_rasters",{})
+            if str(path) in planned:
+                backing = planned[str(path)]
+                pixels = np.load(backing,mmap_mode="r") if isinstance(backing,Path) else backing
+                array = pixels[y:y1,x:x1]
+                return cv2.cvtColor(array,cv2.COLOR_BGR2GRAY)[...,None] if channels==1 else array
+            # Use OpenCV here as in the ordinary loader, including its EXIF orientation.
+            with self.image(path) as (pixels,_):
+                array = pixels[y:y1,x:x1]
+                if channels == 1:
+                    return cv2.cvtColor(array,cv2.COLOR_BGR2GRAY)[...,None]
+                return array
+        if not hasattr(self, "region_reader"):
+            from jdll_unet.geometry import DomainReader, resolve_data_cache_bytes
+            self.region_reader = DomainReader(resolve_data_cache_bytes("auto"))
+        slices = tuple(slice(y,y1) if a=="Y" else slice(x,x1) if a=="X" else slice(None) for a in axes)
+        raw = self.region_reader.read(Path(path),selection=slices)
+        rgb = prepare_pixels(canonical(raw,axes),self.normalization)
+        if rgb.shape[-1]==channels:
+            return rgb[...,::-1] if channels==3 else rgb
+        if channels==3:
+            return np.repeat(rgb,3,axis=-1)
+        return cv2.cvtColor(rgb,cv2.COLOR_RGB2GRAY)[...,None]
+
+    def mask_region(self,path,low,high):
+        axes,kind = self.info(path)[4:]
+        if kind=="raster":
+            # Java's label reader uses raster band zero (including palette indices).
+            with Image.open(path) as source:
+                tile = np.asarray(source.crop((*low,*high)))
+                return tile if tile.ndim==2 else tile[...,0]
+        slices = tuple(slice(low[0],high[0]) if a=="X" else slice(low[1],high[1]) if a=="Y"
+                       else slice(None) for a in axes)
+        if not hasattr(self,"region_reader"):
+            from jdll_unet.geometry import DomainReader, resolve_data_cache_bytes
+            self.region_reader = DomainReader(resolve_data_cache_bytes("auto"))
+        raw = self.region_reader.read(Path(path),role="mask",selection=slices)
+        return canonical(raw,axes)[...,0]
+
+    def plan_reads(self,reads,directory,workers,cache_mb="auto"):
+        from jdll_unet.geometry import DomainReader, resolve_data_cache_bytes
+        from jdll_unet.source_cache import choose,describe
+        import shutil
+        import tempfile
+        self.region_reader = DomainReader(resolve_data_cache_bytes(cache_mb))
+        if len(reads)>5:
+            return
+        budget = self.region_reader.max_bytes // (1+workers)
+        sizes,regional = {},{}
+        for path,count in reads.items():
+            height,width,_,_,_,kind = self.info(str(path))
+            if kind=="raster":
+                sizes[path] = height*width*3
+            else:
+                regional[path] = count
+                fmt,size = self.region_reader.session.read(path,describe,pixels=False)
+                if fmt!="mapped":
+                    sizes[path] = size
+        selected = choose([(p,n,reads[p]) for p,n in sizes.items()],budget)
+        self.planned_rasters = {}
+        self.raster_temp = tempfile.TemporaryDirectory(prefix=".yolo-decoded-",dir=directory,ignore_cleanup_errors=True)
+        for p in reads:
+            if p in regional:
+                continue
+            self.check()
+            if p not in selected and sizes[p]+4096>shutil.disk_usage(directory).free:
+                raise OSError(f"{p} requires {sizes[p]} bytes of temporary decoded storage in {directory}.")
+            with self.image(str(p)) as (pixels,_):
+                if p in selected:
+                    self.planned_rasters[str(p)] = pixels
+                    budget -= pixels.nbytes
+                else:
+                    dest = Path(self.raster_temp.name)/f"{len(self.planned_rasters)}.npy"
+                    np.save(dest,pixels,allow_pickle=False)
+                    self.planned_rasters[str(p)] = dest
+        self.region_reader.max_bytes = max(0,budget)
+        self.region_reader.plan_sources(regional,directory)
+
+    def close(self):
+        if hasattr(self,"region_reader"):
+            self.region_reader.close()
+        if hasattr(self,"raster_temp"):
+            self.planned_rasters.clear()
+            self.raster_temp.cleanup()
+
     def files(self, paths):
         roots = paths if isinstance(paths, (list, tuple)) else [paths]
         result = set()
@@ -228,8 +318,8 @@ class Sources:
         ordinary = {str(Path(p).with_suffix('')) for p in result if not p.lower().endswith('.npy')}
         return sorted(p for p in result if not (p.lower().endswith('.npy') and str(Path(p).with_suffix('')) in ordinary))
 
-    def fit(self, paths, notify, fraction=1.0):
-        files = self.files(paths)
+    def fit(self, paths, notify, fraction=1.0, files=None):
+        files = self.files(paths) if files is None else files
         files = files[:max(1, round(len(files) * fraction))]
         signature = hashlib.sha256()
         for path in files:
@@ -336,25 +426,94 @@ class JdllYoloDataset(YOLODataset):
         raise ValueError('NumPy files are source data, never writable Ultralytics caches')
 
 
-def trainer_class(dataset_yaml, cached_normalization, notify, cancelled):
+def trainer_class(dataset_yaml, cached_normalization, notify, cancelled, run=None):
     def check():
         if cancelled():
             raise InterruptedError('YOLO dataset analysis cancelled')
 
     sources = Sources(dataset_yaml, cached_normalization, check)
+    manifest = Path(dataset_yaml).resolve().parent / "jdll_detection_sources.json"
+    window_sources = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else None
+    plan = None
+    head_strides = (8,16,32)
 
     def dataset(args, path, batch, data, mode, stride):
+        if plan is not None:
+            from yolo_windows import DetectionWindows
+            views = DetectionWindows(plan,sources,mode,args,data.get("channels",3),head_strides)
+            if plan.route != "provided" or mode == "val":
+                return views
+            return NativeViewDataset(views,img_path=path,imgsz=args.imgsz,batch_size=batch,augment=True,
+                                     hyp=copy(args),rect=args.rect,cache=False,single_cls=args.single_cls,
+                                     stride=stride,pad=0,task=args.task,classes=args.classes,data=data,
+                                     fraction=args.fraction)
         return JdllYoloDataset(img_path=path, imgsz=args.imgsz, batch_size=batch, augment=mode == 'train',
                                hyp=copy(args), rect=args.rect or mode == 'val', cache=False,
                                single_cls=args.single_cls, stride=stride, pad=0 if mode == 'train' else 0.5,
                                task=args.task, classes=args.classes, data=data,
                                fraction=args.fraction if mode == 'train' else 1.0, sources=sources)
 
+    class NativeViewDataset(YOLODataset):
+        """Ordinary source split: retain native Mosaic, transforms and background sampling."""
+        def __init__(self,views,**kwargs):
+            self.views = views
+            self.sources = views
+            super().__init__(**kwargs)
+
+        def get_img_files(self,path):
+            n = max(1,round(len(self.views)*self.fraction))
+            return self.views.im_files[:n]
+
+        def get_labels(self):
+            return self.views.labels[:len(self.im_files)]
+
+        def load_image(self,i,rect_mode=True):
+            pixels = self.views.draw(i,False)[0]
+            if self.augment:
+                self.buffer.append(i)
+                if len(self.buffer) > max(1,self.max_buffer_length):
+                    self.buffer.pop(0)
+            shape = pixels.shape[:2]
+            return pixels,shape,shape
+
     class Validator(DetectionValidator):
         def build_dataset(self, img_path, mode='val', batch=None):
             return dataset(self.args, img_path, batch, self.data, mode, self.stride)
 
+        def init_metrics(self, model):
+            super().init_metrics(model)
+            if plan is not None:
+                from yolo_windows import SourceMetrics
+                self.source_metrics = SourceMetrics()
+
+        def update_metrics(self,preds,batch):
+            if plan is None:
+                return super().update_metrics(preds,batch)
+            self.source_metrics.add(self,preds,batch)
+
+        def gather_stats(self):
+            if plan is not None:
+                self.source_metrics.flush(self)
+            super().gather_stats()
+
     class Trainer(DetectionTrainer):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs)
+            self.add_callback("on_train_epoch_start",self._advance_window_sampler)
+            self.add_callback("on_train_end",self._release_sources)
+
+        @staticmethod
+        def _advance_window_sampler(trainer):
+            ds = trainer.train_loader.dataset
+            if hasattr(ds,"set_epoch"):
+                ds.set_epoch(trainer.epoch)
+
+        @staticmethod
+        def _release_sources(trainer):
+            sources.close()
+            from jdll_roi import open_index
+            open_index.cache_clear()
+
         def get_model(self, cfg=None, weights=None, verbose=True):
             model = super().get_model(cfg=cfg, weights=weights, verbose=verbose)
             model.jdll_preprocessing = sources.normalization
@@ -365,6 +524,9 @@ def trainer_class(dataset_yaml, cached_normalization, notify, cancelled):
                 raise ValueError('JDLL read-only datasets require cache=False; source NumPy files are not image caches')
             data = super().get_dataset()
             self.jdll_sources = sources
+            if window_sources is not None:
+                # The actual stride-aligned training size is resolved in _setup_train.
+                return data
             normalization = sources.fit(data['train'], notify, self.args.fraction)
             data['jdll_preprocessing'] = normalization
             notify(message='YOLO input preprocessing: ' + json.dumps(normalization),
@@ -372,8 +534,62 @@ def trainer_class(dataset_yaml, cached_normalization, notify, cancelled):
             return data
 
         def build_dataset(self, img_path, mode='train', batch=None):
+            nonlocal plan, head_strides
+            head_strides = tuple(int(s) for s in self.model.stride.detach().cpu().tolist())
             stride = max(int(self.model.stride.max()), 32)
+            if window_sources is not None and plan is None:
+                from yolo_windows import Plan
+                plan = Plan(window_sources,self.args.imgsz,check,run)
+                self.jdll_train_only = not plan.views["val"]
+                norm = sources.fit(None,notify,files=sorted({window_sources[v.source]["image"] for v in plan.views["train"]}))
+                from collections import Counter
+                reads = Counter(Path(window_sources[v.source]["image"]) for views in plan.views.values() for v in views)
+                budget = "auto"
+                if run:
+                    from jdll_training_continuation import image_cache_mb
+                    budget = image_cache_mb(v["roi_index"] for v in window_sources.values() if v.get("roi_index"))
+                sources.plan_reads(reads,Path(self.save_dir),self.args.workers,budget)
+                self.model.jdll_preprocessing = norm
+                self.data["jdll_preprocessing"] = norm
+                if run:
+                    plan.save(run)
             return dataset(self.args, img_path, batch, self.data, mode, stride)
+
+        def get_dataloader(self,dataset_path,batch_size=16,rank=0,mode="train"):
+            if mode=="val" and getattr(self,"jdll_train_only",False):
+                return None
+            return super().get_dataloader(dataset_path,batch_size,rank,mode)
+
+        def _setup_train(self):
+            super()._setup_train()
+            if plan is not None:
+                from yolo_window_loss import create_criterion
+                for model in (self.model,self.ema.ema):
+                    model.criterion = create_criterion(model,run.start if run else 0)
+                if self.jdll_train_only:
+                    self.best_fitness = -float("inf")
+                    self.metrics = {}
+
+        def validate(self):
+            if getattr(self,"jdll_train_only",False):
+                return {},None
+            return super().validate()
+
+        def final_eval(self):
+            if not getattr(self,"jdll_train_only",False):
+                super().final_eval()
+
+        def save_model(self):
+            if plan is None:
+                return super().save_model()
+            # Export the stock Ultralytics detection model. Rebuild the training
+            # criterion after its device, classes and scheduler epoch are known.
+            ema = self.ema.ema
+            criterion,ema.criterion = ema.criterion,None
+            try:
+                return super().save_model()
+            finally:
+                ema.criterion = criterion
 
         def get_validator(self):
             self.loss_names = 'box_loss', 'cls_loss', 'dfl_loss'

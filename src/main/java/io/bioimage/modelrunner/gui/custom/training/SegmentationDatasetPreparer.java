@@ -163,87 +163,98 @@ public final class SegmentationDatasetPreparer {
         summary.sourceDescription = discovery.description;
         summary.explicitValidationSplit = !discovery.val.rawPairs.isEmpty();
         boolean hasSidecars = hasSidecars(discovery);
-        Path cache =
-                hasSidecars
-                        ? (assignment == null
-                                ? createUniqueGeneratedRoot(input.getName(), modelName, modelsDir)
-                                        .toPath()
-                                : assignment.annotationCache())
-                        : null;
-        Split train = validateSplit("train", discovery.train, summary, target, cache);
-        Split val = validateSplit("val", discovery.val, summary, target, cache);
-        if (train.pairs.isEmpty()) {
-            throw new IllegalArgumentException("No valid training image/mask pairs remain after dataset checks.");
-        }
-        Dimensionality dimensionality = resolveDimensionality(train, val, target);
-        if (target == Framework.CROSS_GOOSE && dimensionality != Dimensionality.TWO_D) {
-            throw new IllegalArgumentException("Cross-GOOSE training requires 2D image/mask pairs; "
-                    + "volumetric or unresolved image geometry is not supported.");
-        }
-        summary.dimensionality = dimensionality;
-
-        boolean backendCanPairDirectly = backendCanPairDirectly(train, target)
-                && backendCanPairDirectly(val, target);
-        ChannelPlan channelPlan = channelPlan(train, val, target);
-        summary.targetImageChannels = channelPlan.targetChannels;
-        summary.channelNormalizationRequired = channelPlan.normalizationRequired;
-        boolean needsGeneratedDataset = !discovery.directlyDigestible || !backendCanPairDirectly
-                || summary.requiresFilteredDataset() || channelPlan.normalizationRequired;
-        if (assignment != null) {
-            List<Pair> training = new ArrayList<>(train.pairs), validation = new ArrayList<>(val.pairs);
-            boolean changed =
-                    assignment.assign(
-                            training,
-                            validation,
-                            p -> p.image,
-                            p -> p.annotation,
-                            p -> p.objectCount > 0,
-                            validFraction,
-                            SPLIT_SEED,
-                            true);
-            train = new Split("train", training);
-            val = new Split("val", validation);
-            summary.generatedValidationSplit = changed && !summary.explicitValidationSplit;
-            needsGeneratedDataset |= changed;
-        } else if (target == Framework.STARDIST && needsGeneratedDataset
-                && val.pairs.isEmpty() && train.pairs.size() > 1) {
-            SplitPair split = splitTrainVal(train.pairs, validFraction, channelPlan.stratify);
-            train = new Split("train", split.train);
-            val = new Split("val", split.val);
-            summary.generatedValidationSplit = !val.pairs.isEmpty();
-        }
-
-        File datasetRoot = input;
-        boolean generated = false;
+        AnnotationCache cache = null;
         if (hasSidecars) {
-            datasetRoot = cache.resolve("dataset").toFile();
-            Files.createDirectories(datasetRoot.toPath());
-            Map<String, List<List<String>>> sources = new LinkedHashMap<>();
-            for (Split group : Arrays.asList(train, val)) {
-                List<List<String>> files = new ArrayList<>();
-                for (Pair pair : group.pairs)
-                    files.add(
-                            Arrays.asList(
-                                    pair.image.getAbsolutePath(), pair.mask.getAbsolutePath()));
-                sources.put(group.name, files);
-            }
-            Files.writeString(
-                    datasetRoot.toPath().resolve("jdll-source-pairs.json"),
-                    new com.google.gson.Gson().toJson(sources));
-            generated = true;
-        } else if (needsGeneratedDataset) {
-            datasetRoot = writeLinkedDataset(input.getName(), modelName, modelsDir, train, val,
-                    channelPlan, logConsumer, assignment != null);
-            generated = true;
+            Path parent = assignment == null
+                    ? createUniqueGeneratedRoot(input.getName(), modelName, modelsDir).toPath().resolve(".annotation_cache")
+                    : assignment.annotationCache();
+            cache = new AnnotationCache(parent);
         }
-        if (generated && new File(input, "classes.json").isFile())
-            Files.copy(
-                    input.toPath().resolve("classes.json"),
-                    datasetRoot.toPath().resolve("classes.json"),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        logSummary(logConsumer, datasetRoot, generated, summary, train, val);
-        return new PreparedDataset(datasetRoot, generated, summary, channelPlan.targetChannels, dimensionality,
-                assignment == null ? null : assignment.spatialSource());
+        try {
+            Split train = validateSplit("train", discovery.train, summary, target, cache);
+            Split val = validateSplit("val", discovery.val, summary, target, cache);
+            if (train.pairs.isEmpty()) {
+                throw new IllegalArgumentException("No valid training image/mask pairs remain after dataset checks.");
+            }
+            Dimensionality dimensionality = resolveDimensionality(train, val, target);
+            if (target == Framework.CROSS_GOOSE && dimensionality != Dimensionality.TWO_D) {
+                throw new IllegalArgumentException("Cross-GOOSE training requires 2D image/mask pairs; "
+                        + "volumetric or unresolved image geometry is not supported.");
+            }
+            summary.dimensionality = dimensionality;
+
+            boolean backendCanPairDirectly = backendCanPairDirectly(train, target)
+                    && backendCanPairDirectly(val, target);
+            ChannelPlan channelPlan = channelPlan(train, val, target);
+            summary.targetImageChannels = channelPlan.targetChannels;
+            summary.channelNormalizationRequired = channelPlan.normalizationRequired;
+            boolean needsGeneratedDataset = !discovery.directlyDigestible || !backendCanPairDirectly
+                    || summary.requiresFilteredDataset() || channelPlan.normalizationRequired;
+            boolean planWindows = assignment != null
+                    && !summary.explicitValidationSplit
+                    && train.pairs.stream().filter(p -> p.objectCount > 0).count() <= 5;
+            if (assignment != null && !planWindows) {
+                List<Pair> training = new ArrayList<>(train.pairs), validation = new ArrayList<>(val.pairs);
+                boolean changed =
+                        assignment.assign(
+                                training,
+                                validation,
+                                p -> p.image,
+                                p -> p.annotation,
+                                p -> p.objectCount > 0,
+                                validFraction,
+                                SPLIT_SEED,
+                                true);
+                train = new Split("train", training);
+                val = new Split("val", validation);
+                summary.generatedValidationSplit = changed && !summary.explicitValidationSplit;
+                needsGeneratedDataset |= changed;
+            } else if (assignment == null && target == Framework.STARDIST && needsGeneratedDataset
+                    && val.pairs.isEmpty() && train.pairs.size() > 1) {
+                SplitPair split = splitTrainVal(train.pairs, validFraction, channelPlan.stratify);
+                train = new Split("train", split.train);
+                val = new Split("val", split.val);
+                summary.generatedValidationSplit = !val.pairs.isEmpty();
+            }
+
+            File datasetRoot = input;
+            boolean generated = false;
+            if (hasSidecars || planWindows) {
+                datasetRoot = hasSidecars ? cache.directory().resolve("dataset").toFile()
+                        : createUniqueGeneratedRoot(input.getName(), modelName, modelsDir);
+                Files.createDirectories(datasetRoot.toPath());
+                Map<String, List<List<String>>> sources = new LinkedHashMap<>();
+                for (Split group : Arrays.asList(train, val)) {
+                    List<List<String>> files = new ArrayList<>();
+                    for (Pair pair : group.pairs)
+                        files.add(
+                                Arrays.asList(
+                                        pair.image.getAbsolutePath(), pair.mask.getAbsolutePath()));
+                    sources.put(group.name, files);
+                }
+                Files.writeString(
+                        datasetRoot.toPath().resolve("jdll-source-pairs.json"),
+                        new com.google.gson.Gson().toJson(sources));
+                generated = true;
+            } else if (needsGeneratedDataset) {
+                datasetRoot = writeLinkedDataset(input.getName(), modelName, modelsDir, train, val,
+                        channelPlan, logConsumer, assignment != null);
+                generated = true;
+            }
+            if (generated && new File(input, "classes.json").isFile())
+                Files.copy(
+                        input.toPath().resolve("classes.json"),
+                        datasetRoot.toPath().resolve("classes.json"),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            logSummary(logConsumer, datasetRoot, generated, summary, train, val);
+            return new PreparedDataset(datasetRoot, generated, summary, channelPlan.targetChannels, dimensionality,
+                    assignment == null ? null : assignment.spatialSource(), cache);
+        } catch (IOException | RuntimeException | Error failure) {
+            if (cache != null) {
+                try { cache.close(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
+            }
+            throw failure;
+        }
     }
 
     /** Discover original image/mask paths for backends that validate pixels and split domains themselves. */
@@ -253,6 +264,16 @@ public final class SegmentationDatasetPreparer {
 
     public static Map<String, List<List<String>>> discoverSourcePairs(
             File root, Path annotationCache) throws IOException {
+        return discoverSourcePairs(root, annotationCache, null);
+    }
+
+    public static Map<String, List<List<String>>> discoverJobSources(File root, AnnotationCache job)
+            throws IOException {
+        return discoverSourcePairs(root, job.directory(), job);
+    }
+
+    private static Map<String, List<List<String>>> discoverSourcePairs(File root, Path annotationCache,
+            AnnotationCache job) throws IOException {
         Discovery discovery = discover(root, Framework.UNET);
         if (discovery.train.rawPairs.isEmpty()) throw new IOException("No training image/mask pairs in " + root);
         if (discovery.val.rawPairs.isEmpty()) {
@@ -279,9 +300,8 @@ public final class SegmentationDatasetPreparer {
                         pairs.add(
                                 Arrays.asList(
                                         pair.image.getAbsolutePath(),
-                                        match.annotations
-                                                .write(annotationCache, match.file)
-                                                .toString()));
+                                        (job == null ? match.annotations.write(annotationCache, match.file)
+                                                 : match.annotations.write(job, match.file)).toString()));
                         continue;
                     }
                 }
@@ -616,7 +636,7 @@ public final class SegmentationDatasetPreparer {
     }
 
     private static Split validateSplit(
-            String name, LayoutResult layout, Summary summary, Framework framework, Path cache)
+            String name, LayoutResult layout, Summary summary, Framework framework, AnnotationCache cache)
             throws IOException {
         List<Pair> valid = new ArrayList<Pair>();
         for (RawPair raw : layout.rawPairs) {
@@ -1362,7 +1382,13 @@ public final class SegmentationDatasetPreparer {
         }
     }
 
-    public static final class PreparedDataset {
+    public static final class PreparedDataset implements AutoCloseable {
+        private final AnnotationCache cache;
+
+        @Override public void close() throws IOException {
+            if (cache != null) cache.close();
+        }
+
         private final File spatialSource;
         public String getSpatialSource() { return spatialSource == null ? null : spatialSource.getAbsolutePath(); }
         private final File datasetRoot;
@@ -1372,7 +1398,8 @@ public final class SegmentationDatasetPreparer {
         private final Dimensionality dimensionality;
 
         private PreparedDataset(File datasetRoot, boolean generated, Summary summary, int targetImageChannels,
-                Dimensionality dimensionality, File spatialSource) {
+                Dimensionality dimensionality, File spatialSource, AnnotationCache cache) {
+            this.cache = cache;
             this.spatialSource = spatialSource;
             this.datasetRoot = datasetRoot;
             this.generated = generated;

@@ -25,7 +25,7 @@ pip = "*"
 setuptools = "<81"
 
 [pypi-dependencies]
-jdll-roi = { git = "https://github.com/carlosuc3m/jdll-roi.git", rev = "e5310d36cd8ea62639ef19f8d0373be7c878f5c4" }
+jdll-roi = { git = "https://github.com/carlosuc3m/jdll-roi.git", rev = "379207b6b03a36b29ef2c269c8dad8d3ff526685" }
 stardist = "==0.9.1"
 csbdeep = "==0.8.2"
 # Compressed TIFF region reads use the Zarr 2 store provided by this tifffile version.

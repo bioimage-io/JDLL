@@ -13,6 +13,32 @@ import static org.junit.Assert.*;
 public class YoloAnnotationTrainingTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void plannedDenseMasksKeepOriginalInstanceIdsAlignedWithBoxes() throws Exception {
+        Path root=temporary.getRoot().toPath();
+        Path images=Files.createDirectories(root.resolve("data/images"));
+        Path masks=Files.createDirectories(root.resolve("data/masks"));
+        BufferedImage mask = new BufferedImage(32,32,BufferedImage.TYPE_USHORT_GRAY);
+        ImageIO.write(mask,"png",images.resolve("field.png").toFile());
+        for (int y=2;y<10;y++) for (int x=3;x<11;x++) mask.getRaster().setSample(x,y,0,40000);
+        for (int y=14;y<21;y++) for (int x=15;x<22;x++) mask.getRaster().setSample(x,y,0,7);
+        assertTrue(ImageIO.write(mask,"png",masks.resolve("field_labels.png").toFile()));
+        Path dataset=images.getParent();
+        io.bioimage.modelrunner.gui.custom.training.TrainingSplit split =
+                new io.bioimage.modelrunner.gui.custom.training.TrainingSplit(dataset.toFile(),root.resolve("run").toFile(),null,null);
+        try (YoloDatasetPreparationResult result = YoloDatasetPreparer.prepareDetailed(dataset.toString(),"model",
+                root.resolve("models").toString(),64,null,split)) {
+            Path file=result.getYaml().toPath().resolveSibling("jdll_detection_sources.json");
+            com.google.gson.JsonObject record=com.google.gson.JsonParser.parseString(Files.readString(file)).getAsJsonObject()
+                    .entrySet().iterator().next().getValue().getAsJsonObject();
+            assertEquals(2,record.getAsJsonArray("boxes").size());
+            for (int i=0;i<2;i++) {
+                com.google.gson.JsonArray box=record.getAsJsonArray("boxes").get(i).getAsJsonArray();
+                int id=record.getAsJsonArray("mask_ids").get(i).getAsInt();
+                assertEquals(id,mask.getRaster().getSample(box.get(1).getAsInt(),box.get(2).getAsInt(),0));
+            }
+        }
+    }
+
     @Test public void yamlKeepsClassNamesAndPrefersRasterToGeoJson() throws Exception {
         Path root = temporary.getRoot().toPath();
         Path dataset = Files.createDirectory(root.resolve("data"));

@@ -154,13 +154,8 @@ final class YoloDatasetPreparer {
             if (assignment != null && (dataset.hasTrainOnly() || dataset.hasTrainAndVal())) {
                 List<YoloSample> training = new ArrayList<>(dataset.train.samples);
                 List<YoloSample> validation = dataset.hasTrainAndVal() ? new ArrayList<>(dataset.val.samples) : new ArrayList<>();
-                boolean changed = assign(assignment, training, validation);
-                if (needsRegions(training, validation, assignment))
-                    return spatialDataset(input.getName(), modelName, modelsDir, dataset.namesOrInferred(),
-                            boxSources(training), boxSources(validation), imageSize, assignment, logConsumer);
-                if (changed)
-                    return createGeneratedYoloDataset(dataset.sourceName(), modelName, modelsDir, dataset.namesOrInferred(),
-                            training, validation, false, logConsumer);
+                return prepareBoxSources(input, modelName, modelsDir, dataset.namesOrInferred(), training,
+                        validation, imageSize, assignment, logConsumer);
             }
             if (dataset.hasTrainAndVal()) {
                 log(logConsumer, "Found YOLO train/validation splits. Using YAML: " + yaml.getAbsolutePath());
@@ -194,13 +189,8 @@ final class YoloDatasetPreparer {
         if (assignment != null && trainSplit != null && !trainSplit.samples.isEmpty()) {
             List<YoloSample> training = new ArrayList<>(trainSplit.samples);
             List<YoloSample> validation = valSplit == null ? new ArrayList<>() : new ArrayList<>(valSplit.samples);
-            boolean changed = assign(assignment, training, validation);
-            if (needsRegions(training, validation, assignment))
-                return spatialDataset(input.getName(), modelName, modelsDir, inferNamesFromLabelFiles(training, validation),
-                        boxSources(training), boxSources(validation), imageSize, assignment, logConsumer);
-            if (changed)
-                return createGeneratedYoloDataset(input.getName(), modelName, modelsDir, inferNamesFromLabelFiles(training, validation),
-                        training, validation, false, logConsumer);
+            return prepareBoxSources(input, modelName, modelsDir, inferNamesFromLabelFiles(training, validation),
+                    training, validation, imageSize, assignment, logConsumer);
         }
         if (trainSplit != null && !trainSplit.samples.isEmpty()
                 && valSplit != null && !valSplit.samples.isEmpty()) {
@@ -232,15 +222,15 @@ final class YoloDatasetPreparer {
                 findMaskSamples(input, "valid"));
         if (!trainMasks.isEmpty()) {
             if (assignment != null) {
+                if (valMasks.isEmpty() && trainMasks.stream().filter(p -> !p.boxes.isEmpty()).count() <= 5)
+                    return windowSources(input, modelName, modelsDir, Collections.singletonList(DEFAULT_CLASS_NAME), trainMasks, logConsumer);
                 trainMasks = new ArrayList<>(trainMasks);
                 valMasks = new ArrayList<>(valMasks);
                 assignment.assignDetections(trainMasks, valMasks, p -> p.image, p -> p.mask, p -> !p.boxes.isEmpty(),
                         1 - TRAIN_FRACTION, SPLIT_SEED, (p, region) -> containsBox(p.boxes, region));
+                return windowSources(input, modelName, modelsDir, Collections.singletonList(DEFAULT_CLASS_NAME),
+                        trainMasks, valMasks, logConsumer);
             }
-            if (assignment != null && (trainMasks.size() + valMasks.size() == 1
-                    || java.util.stream.Stream.concat(trainMasks.stream(),valMasks.stream()).anyMatch(p -> assignment.previouslySpatial(p.image))))
-                return spatialDataset(input.getName(), modelName, modelsDir, Collections.singletonList(DEFAULT_CLASS_NAME),
-                        trainMasks, valMasks, imageSize, assignment, logConsumer);
             boolean splitTrain = valMasks.isEmpty();
             log(logConsumer, "Dataset is not directly YOLO-compatible; converting instance masks to YOLO labels.");
             log(logConsumer, "Found " + trainMasks.size() + " training mask image(s)"
@@ -378,13 +368,24 @@ final class YoloDatasetPreparer {
         }
         Map<File, List<File>> directories = new HashMap<>();
         Map<File, Map<File, File>> rasters = new HashMap<>();
-        boolean hasSidecars = false;
+        boolean hasAnnotations = false;
         for (List<AnnotationSource> group : groups.values()) for (AnnotationSource p : group) {
-            List<File> dirs = directories.computeIfAbsent(p.image.getParentFile(),
-                    folder -> SegmentationDatasetPreparer.annotationDirectories(folder, p.annotationDirectory));
-            if (!hasSidecars && TrainingAnnotations.hasCandidateInDirectories(p.image, dirs)) hasSidecars = true;
+            File folder = p.image.getParentFile();
+            List<File> dirs = directories.computeIfAbsent(folder,
+                    f -> SegmentationDatasetPreparer.annotationDirectories(f, p.annotationDirectory));
+            if (hasAnnotations) continue;
+            hasAnnotations = TrainingAnnotations.hasCandidateInDirectories(p.image, dirs)
+                    || split != null && p.raster != null;
+            if (!hasAnnotations && split != null && yaml != null) {
+                File boxLabels = labelForImagePath(p.image);
+                if (boxLabels == null || !boxLabels.isFile()) {
+                    if (!rasters.containsKey(folder))
+                        rasters.put(folder, SegmentationDatasetPreparer.pairedRasterMasks(folder, dirs));
+                    hasAnnotations = rasters.get(folder).containsKey(p.image);
+                }
+            }
         }
-        if (!hasSidecars) return null;
+        if (!hasAnnotations) return null;
         if (yaml != null) names.addAll(annotationClassNames(yamlNames, yaml));
         Map<String, List<AnnotatedDetection>> sources = new LinkedHashMap<>();
         int maxId = -1;
@@ -476,10 +477,30 @@ final class YoloDatasetPreparer {
                                     b.getMaxY(),
                                     boxes.size()));
                 }
-                dest.add(new MaskSample(item.image, item.source, a.width, a.height, boxes));
+                MaskSample sample = new MaskSample(item.image, item.source, a.width, a.height, boxes);
+                sample.rois = a;
+                dest.add(sample);
             }
         if (train.isEmpty()) throw new IOException("No annotated training images in " + input);
         if (split != null) {
+            if (val.isEmpty() && train.stream().filter(p -> !p.boxes.isEmpty()).count() <= 5) {
+                List<MaskSample> shapes = new ArrayList<>();
+                for (MaskSample sample : train)
+                    if (sample.rois != null && sample.rois.eligible(true).stream().anyMatch(r -> !r.rectangle))
+                        shapes.add(sample);
+                if (shapes.isEmpty()) return windowSources(input, model, modelsDir, names, train, log);
+                io.bioimage.modelrunner.gui.custom.training.AnnotationCache cache =
+                        new io.bioimage.modelrunner.gui.custom.training.AnnotationCache(split.annotationCache());
+                try {
+                    for (MaskSample sample : shapes) sample.geometry = sample.rois.writeDetectionGeometry(cache, sample.mask);
+                    YoloDatasetPreparationResult result = windowSources(input, model, modelsDir, names, train, log);
+                    result.annotations = cache;
+                    return result;
+                } catch (IOException | RuntimeException | Error failure) {
+                    cache.close();
+                    throw failure;
+                }
+            }
             split.assignDetections(
                     train,
                     val,
@@ -489,11 +510,7 @@ final class YoloDatasetPreparer {
                     1 - TRAIN_FRACTION,
                     SPLIT_SEED,
                     (p, region) -> containsBox(p.boxes, region));
-            if (train.size() + val.size() == 1
-                    || java.util.stream.Stream.concat(train.stream(), val.stream())
-                            .anyMatch(p -> split.previouslySpatial(p.image)))
-                return spatialDataset(
-                        input.getName(), model, modelsDir, names, train, val, size, split, log);
+            return windowSources(input, model, modelsDir, names, train, val, log);
         }
         GenerationStats ts = new GenerationStats(), vs = new GenerationStats();
         return writeGeneratedDataset(
@@ -508,9 +525,62 @@ final class YoloDatasetPreparer {
                 vs);
     }
 
-    private static boolean needsRegions(List<YoloSample> train, List<YoloSample> val, TrainingSplit assignment) {
-        return train.size()+val.size() == 1 || java.util.stream.Stream.concat(train.stream(), val.stream())
-                .anyMatch(p -> assignment.previouslySpatial(p.image));
+    /** Supply native box coordinates before any size filtering. The Python trainer resolves its actual input side. */
+    private static YoloDatasetPreparationResult windowSources(File input, String model, String modelsDir,
+            List<String> names, List<MaskSample> samples, Consumer<String> log) throws IOException {
+        return windowSources(input,model,modelsDir,names,samples,null,log);
+    }
+
+    private static YoloDatasetPreparationResult windowSources(File input, String model, String modelsDir,
+            List<String> names, List<MaskSample> training, List<MaskSample> validation, Consumer<String> log) throws IOException {
+        File root = createUniqueGeneratedRoot(input.getName(), model, modelsDir);
+        Files.createDirectories(new File(root, "images/train").toPath());
+        Files.createDirectories(new File(root, "images/val").toPath());
+        Path base = (input.isDirectory() ? input : input.getParentFile()).toPath().toAbsolutePath();
+        Map<String, Object> sources = new LinkedHashMap<>();
+        List<MaskSample> samples = new ArrayList<>(training);
+        if (validation != null) samples.addAll(validation);
+        Set<MaskSample> held = validation == null ? Collections.emptySet() : new HashSet<>(validation);
+        for (MaskSample sample : samples) {
+            Map<String, Object> source = new LinkedHashMap<>();
+            if (validation != null) source.put("role",held.contains(sample) ? "val" : "train");
+            if (held.contains(sample) && sample.boxes.isEmpty() && sample.rois == null)
+                source.put("reviewed_negative", true);
+            source.put("image", sample.image.getAbsolutePath());
+            source.put("annotation", sample.mask.getAbsolutePath());
+            if (sample.geometry != null) source.put("roi_index", sample.geometry.toString());
+            if (validation == null && sample.maskIds != null) source.put("mask_ids",sample.maskIds);
+            source.put("shape", new int[]{sample.height, sample.width});
+            List<double[]> objects = new ArrayList<>();
+            for (Box b : sample.boxes) if (b.isValid())
+                objects.add(new double[]{b.classId, b.x1, b.y1, b.x2, b.y2});
+            source.put("boxes", objects);
+            sources.put(pathRelativeTo(base.toFile(),sample.image).replace(File.separatorChar, '/'), source);
+        }
+        try (java.io.Writer writer = Files.newBufferedWriter(root.toPath().resolve("jdll_detection_sources.json"), StandardCharsets.UTF_8)) {
+            new Gson().toJson(sources, writer);
+        }
+        File yaml = new File(root, GENERATED_YAML_NAME);
+        writeYaml(yaml, root, "images/train", "images/val", names);
+        if (validation == null) log(log, "Finding a suitable training and validation split…");
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("source_images", sources.size());
+        return new YoloDatasetPreparationResult(yaml, summary);
+    }
+
+    private static YoloDatasetPreparationResult prepareBoxSources(File input, String model, String modelsDir,
+            List<String> names, List<YoloSample> train, List<YoloSample> val, int imageSize,
+            TrainingSplit split, Consumer<String> log) throws IOException {
+        List<MaskSample> training = boxSources(train), validation = boxSources(val);
+        boolean keepRegions = validation.isEmpty() && split.hasSavedSpatialSplit();
+        if (validation.isEmpty() && !keepRegions && training.stream().filter(s -> !s.boxes.isEmpty()).count() <= 5)
+            return windowSources(input, model, modelsDir, names, training, log);
+        split.assignDetections(training, validation, s -> s.image, s -> s.mask, s -> !s.boxes.isEmpty(),
+                1 - TRAIN_FRACTION, SPLIT_SEED, (s, region) -> containsBox(s.boxes, region));
+        if (keepRegions && java.util.stream.Stream.concat(training.stream(), validation.stream())
+                .anyMatch(s -> split.previouslySpatial(s.image)))
+            return spatialDataset(input.getName(), model, modelsDir, names, training, validation, imageSize, split, log);
+        return windowSources(input, model, modelsDir, names, training, validation, log);
     }
 
     private static List<MaskSample> boxSources(List<YoloSample> samples) throws IOException {
@@ -1800,14 +1870,20 @@ final class YoloDatasetPreparer {
                 }
             }
             List<Box> boxes = new ArrayList<Box>();
+            List<Integer> maskIds = new ArrayList<>();
             int objectIndex = 0;
             for (Map.Entry<Integer, int[]> entry : bounds.entrySet()) {
                 int[] b = entry.getValue();
                 int pixelArea = pixelAreas.getOrDefault(entry.getKey(), 0);
                 Box box = new Box(0, b[0], b[1], b[2] + 1.0, b[3] + 1.0, objectIndex++, pixelArea);
-                if (box.isValid()) boxes.add(box);
+                if (box.isValid()) {
+                    boxes.add(box);
+                    maskIds.add(entry.getKey());
+                }
             }
-            return new MaskSample(imageFile, maskFile, size.width, size.height, boxes);
+            MaskSample sample = new MaskSample(imageFile, maskFile, size.width, size.height, boxes);
+            sample.maskIds = maskIds;
+            return sample;
         } catch (IOException e) {
             if (String.valueOf(e.getMessage()).contains(NpyImageFile.DOCUMENTATION_URL)) throw e;
             throw invalidMask(maskFile, "Cannot read mask: " + e.getMessage());
@@ -2171,6 +2247,9 @@ final class YoloDatasetPreparer {
     }
 
     private static final class MaskSample {
+        private RoiAnnotations rois;
+        private Path geometry;
+        private List<Integer> maskIds;
         private final File image;
         private final int width;
         private final int height;

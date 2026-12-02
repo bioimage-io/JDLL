@@ -18,7 +18,7 @@ from jdll_training_continuation import atomic_json, indexed_holdout, read_json, 
 
 def single_holdout(pair, reader):
     """Choose a spatial split near 80/20 with foreground on both sides and no cut object."""
-    if pair.mask.suffix.lower() == ".jroi":
+    if pair.mask.suffix.lower() in {".jroi", ".jref"}:
         from jdll_roi import open_index
 
         index = open_index(pair.mask)
@@ -49,7 +49,7 @@ def single_holdout(pair, reader):
                      "Provide a separate val/images and val/masks pair.")
 
 
-def source_splits(root, reader, notify, check, sources, run=None):
+def source_splits(root, reader, notify, check, sources, run=None, plan=None):
     if sources is None:
         splits = discover_dataset(root)
     else:
@@ -66,7 +66,7 @@ def source_splits(root, reader, notify, check, sources, run=None):
         seen_images, seen_masks = set(), set()
         for pair in pairs:
             check()
-            if pair.mask.suffix.lower() == ".jroi":
+            if pair.mask.suffix.lower() in {".jroi", ".jref"}:
                 from jdll_roi import open_index
 
                 open_index(pair.mask).check_exclusive()
@@ -80,6 +80,14 @@ def source_splits(root, reader, notify, check, sources, run=None):
             result.append(verified)
         return result
     train = inspect(splits.train)
+    annotated = [p for p in train if any(p.plane_positive_counts)]
+    if not annotated:
+        raise ValueError("No annotated cells in training data")
+    if plan is not None and not splits.explicit_val and len(annotated) <= 5:
+        notify("Finding a suitable training and validation split…")
+        planned = plan(annotated, len(annotated) == len(train))
+        return ([p for p in train if p.image.relative_to(root).as_posix() in planned.train_sources],
+                [p for p in train if p.image.relative_to(root).as_posix() in planned.val_sources])
     previous = read_json(run.parent / "split.json") if run and run.parent else {}
     if run and run.parent and not splits.explicit_val and not previous:
         notify("No saved automatic split. Rebuilding validation from the current dataset.")
@@ -143,8 +151,7 @@ def source_splits(root, reader, notify, check, sources, run=None):
             train, val = single_holdout(positives[0], reader)
         else:
             train, val = split_sources(positives, .2, 42)
-        # Pure background can expose false positives during validation.
-        val.extend(empty)
+        # Empty source annotations do not create automatic validation fields.
     if not any(map(positive, val)):
         annotated = sorted((p for p in train if positive(p)), key=lambda p: bool(p.region))
         if len(annotated) >= 2:
@@ -171,6 +178,8 @@ def source_splits(root, reader, notify, check, sources, run=None):
             train.extend(left)
             val.extend(right)
             notify("Reserved disjoint training and validation regions in the only annotated source.")
+    from jdll_roi import indexed
+    val = [p for p in val if positive(p) or splits.explicit_val and not indexed(p.mask)]
     if run:
         if not splits.explicit_val:
             atomic_json(run.directory / "split.json", dict(
@@ -195,13 +204,50 @@ def pack_channels(image, channels):
     return packed
 
 
-def prepare_dataset(root, work, channels, notify, check, sources=None, check_space=None, run=None):
+def prepare_dataset(root, work, channels, notify, check, sources=None, check_space=None, run=None,
+                    session=None, reference=30., patch=224, cleanup=None):
     # Native train_seg(load_files=False) loads only the fields used by the current batch.
     # Normalize each full field once; native training still owns diameter scaling and augmentation.
     records = {"train": [], "val": []}
-    with image_reading_session(lambda kind, **e: notify(e["message"]) if e.get("message") else None) as session:
-        reader = DomainReader(session=session)
-        train, val = source_splits(Path(root), reader, notify, check, sources, run)
+    from contextlib import nullcontext
+    from jdll_unet.geometry import resolve_data_cache_bytes
+    managed = session is not None
+    with nullcontext(session) if managed else image_reading_session(lambda kind, **e: notify(e["message"]) if e.get("message") else None) as session:
+        from jdll_training_continuation import paired_cache_mb
+        reader = DomainReader(session=session, max_bytes=resolve_data_cache_bytes(paired_cache_mb(sources)))
+        provider = None
+        root = Path(root)
+        def plan(pairs, all_annotated):
+            nonlocal provider
+            from cellpose_windows import PreparedBatches
+            from jdll_roi import annotation_source
+            by_key = {p.image.relative_to(root).as_posix():p for p in pairs}
+            def save(provider,tr,va):
+                if not run:
+                    return
+                def identity(k):
+                    return [k,annotation_source(by_key[k].mask).relative_to(root).as_posix()]
+                def entries(keys):
+                    return [identity(k) for k in keys]
+                split = dict(train=entries(provider.train_sources),val=entries(provider.val_sources),
+                             planner_version=1,route=provider.route,seed=42,patch=[patch,patch],
+                             diameters=provider.diameters,reference_diameter=reference,
+                             sources={k:dict(shape=list(by_key[k].spatial_shape),axes=by_key[k].image_axes)
+                                      for k in by_key},windows=dict(train=[w.record() for w in tr],val=[w.record() for w in va]))
+                run.write_split(split)
+                fields = [(by_key[w.source].image, by_key[w.source].mask, (w.plane,w.native_bounds)) for w in va]
+                if not provider.planned:
+                    fields = [(by_key[k].image,by_key[k].mask,()) for k in provider.val_sources]
+                run.info["validation"] = validation_signature(root,fields)
+                run.flush()
+            provider = PreparedBatches(pairs,reader,work,root,channels,reference,patch,check,notify,save,check_space,cleanup,
+                                       small=all_annotated,run=run)
+            return provider
+        train, val = source_splits(root, reader, notify, check, sources, run, plan if managed else None)
+        if provider is not None:
+            return {"provider":provider, **{role:[dict(source=str(root / w.source), plane=w.plane or 0,
+                    region=w.native_bounds, instances=provider.counts[w.source,w.plane,w.origin], anchor=w)
+                    for w in provider.groups[role]] for role in ("train","val")}}
         if check_space is not None:
             check_space(train, val)
         for split, pairs in (("train", train), ("val", val)):
@@ -216,7 +262,7 @@ def prepare_dataset(root, work, channels, notify, check, sources=None, check_spa
                     if split == "train" and not plane.any():
                         skipped += 1
                         continue
-                    if pair.mask.suffix.lower() == ".jroi":
+                    if pair.mask.suffix.lower() in {".jroi", ".jref"}:
                         # A multipart ROI is one instance. Native flows need consecutive IDs per plane.
                         present = np.bincount(plane.ravel()) > 0
                         present[0] = False

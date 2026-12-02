@@ -164,6 +164,9 @@ public class StarDistPluginUI extends StardistGUI implements ActionListener {
     }
 
     private void updateProbabilityThresholdFromSelectedModel() {
+        inferencePanel.getImageDisplayPanel().setCalibratedModel(
+                io.bioimage.modelrunner.model.special.stardist.StarDist.effectiveCalibration(
+                        inferencePanel.getModelSelectionPanel().getSelectedModelValue()) != null);
         inferencePanel.getThresholdSlider().setThreshold(
                 probabilityThresholdForModel(inferencePanel.getModelSelectionPanel().getSelectedModelValue()));
     }
@@ -539,6 +542,7 @@ public class StarDistPluginUI extends StardistGUI implements ActionListener {
     		return;
     	}
     	RandomAccessibleInterval<T> rai = this.consumer.convertIntoRai(objIm);
+        inferenceService.setCalibration(consumer.getImageCalibration(objIm));
         inferenceService.setObjectSizeByTime(inferenceSizeHints.forImage(null));
     	Consumer<String> logConsumer = str -> SwingUtilities.invokeLater(() ->
     			StarDistPluginUI.this.inferencePanel.getLogPanel().appendHtml(str));
@@ -586,6 +590,12 @@ public class StarDistPluginUI extends StardistGUI implements ActionListener {
                 final boolean[] emittedPatchProgress = new boolean[] {false};
                 try {
                     RandomAccessibleInterval<T> rai = readImageFileAsRai(imageFile);
+                    inferenceService.setCalibration(null);
+                    try (PreviewReader reader = consumer.openPreviewReader(imageFile)) {
+                        if (reader != null) inferenceService.setCalibration(reader.calibration());
+                    } catch (java.io.IOException unavailable) {
+                        logConsumer.accept("Using image pixels without physical calibration for " + imageFile.getName());
+                    }
                     inferenceService.setObjectSizeByTime(inferenceSizeHints.forImage(imageFile));
                     List<Tensor<T>> outputs = inferenceService.runWithProgress(modelPath, rai, progress -> {
                         if (progress == null) {

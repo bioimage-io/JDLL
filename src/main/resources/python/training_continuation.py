@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 from pathlib import Path
+from functools import lru_cache
 from dataclasses import replace
 
 
@@ -52,6 +53,31 @@ def source_pairs(root):
     return read_json(Path(root) / "jdll-source-pairs.json")
 
 
+def source_name(path, root):
+    """Keep splits portable within a dataset and support external Windows volumes."""
+    try:
+        return Path(os.path.relpath(path, root)).as_posix()
+    except ValueError:
+        return Path(path).absolute().as_posix()
+
+
+def image_cache_mb(masks, setting="auto"):
+    """Share the coordinator's RAM snapshot with every reader using its annotation job."""
+    if setting == "auto":
+        for mask in masks:
+            path = Path(mask)
+            if path.suffix.lower() not in {".jroi", ".jref"}:
+                continue
+            budget = path.parent / "image-cache-bytes"
+            if budget.is_file():
+                return int(budget.read_text()) / 1024**2
+    return setting
+
+
+def paired_cache_mb(sources, setting="auto"):
+    return image_cache_mb((m for role in ("train","val") for _,m in (sources or {}).get(role,())), setting)
+
+
 def lock_worker(stream):
     stream.seek(0)
     if os.name == "nt":
@@ -96,7 +122,8 @@ def select_checkpoint(directory, info):
 
 
 class TrainingRun:
-    def __init__(self, directory, epochs, base=None, legacy=None):
+    def __init__(self, directory, epochs, base=None, legacy=None, *, report=None):
+        self.report = report
         self.directory = Path(directory).absolute()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "continuation.json"
@@ -231,7 +258,7 @@ class TrainingRun:
     def domain_index(pair):
         """StarDist wraps its source; the PyTorch readers carry the mask path directly."""
         path = getattr(getattr(pair, "source", pair), "mask", None)
-        if path is not None and Path(path).suffix.lower() == ".jroi":
+        if path is not None and Path(path).suffix.lower() in {".jroi", ".jref"}:
             from jdll_roi import open_index
             return open_index(path)
         return None
@@ -333,6 +360,52 @@ class TrainingRun:
             val.append(candidate)
         return train, val
 
+    def write_split(self, record):
+        if hasattr(self, "window_history"):
+            record["planning"],record["windows"] = self.window_history
+        atomic_json(self.directory / "split.json", record)
+        if self.report is None:
+            return
+        route = record.get("route")
+        ntrain, nval = (len(record[role]) for role in ("train","val"))
+        if route == "whole_small":
+            self.report(f"Holding out one whole annotated image for validation. Training uses the other {ntrain} images.")
+        elif route == "windows":
+            train, val = (record["windows"][role] for role in ("train","val"))
+            if not val:
+                self.report(f"Using all {len(train)} annotated windows from {ntrain} source(s) for training. "
+                            "No holdout met the capacity, annotated-window and training-coverage requirements.")
+            else:
+                shared = {w["source"] for w in train} & {w["source"] for w in val}
+                holdout = "Validation shares a source with training." if shared else "Validation holds out entire sources."
+                self.report(f"Training uses {len(train)} windows from {ntrain} source(s). "
+                            f"Validation uses {len(val)} fixed windows from {nval} source(s). {holdout}")
+
+    def record_windows(self, route, sources, train, val, seed, patch):
+        from jdll_roi import annotation_source, indexed
+
+        def names(key):
+            p = sources[key]
+            annotation = annotation_source(p.mask) if indexed(p.mask) else p.mask
+            return [source_name(f, self.source_root) for f in (p.image, annotation)]
+
+        planned = route == "windows"
+        result = dict(route=route, planner_version=1, seed=int(seed), patch=list(map(int,patch)),
+                      sources={k:dict(shape=list(map(int,p.spatial_shape)), axes=p.mask_axes)
+                               for k,p in sources.items()}, windows={})
+        fields = []
+        for role, items in (("train", train), ("val", val)):
+            keys = sorted({a.source for a in items}) if planned else list(items)
+            result[role] = [names(k) for k in keys]
+            if planned:
+                result["windows"][role] = [a.record() for a in items]
+            if role == "val":
+                fields = ([(sources[a.source].image, sources[a.source].mask, (a.plane,a.native_bounds))
+                           for a in items] if planned else [(sources[k].image,sources[k].mask,()) for k in keys])
+        self.write_split(result)
+        self.info["validation"] = validation_signature(self.source_root, fields)
+        self.flush()
+
     def record_domains(self, train, val):
         if not (self.directory / "split.json").is_file():
             if getattr(self, "spatial_source", None):
@@ -361,6 +434,21 @@ class TrainingRun:
         self.flush()
 
 
+@lru_cache(maxsize=256)
+def source_digest(path, size, modified, changed):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def original_digest(path):
+    path = Path(path).resolve()
+    stamp = path.stat()
+    return source_digest(path, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns)
+
+
 def validation_signature(root, fields):
     """Fingerprint original validation pixels/annotations once, including spatial holdouts."""
     root = Path(root).absolute()
@@ -369,25 +457,28 @@ def validation_signature(root, fields):
     for image, annotation, region in sorted(fields, key=lambda f: tuple(str(v) for v in f)):
         for name in (image, annotation):
             path = Path(name).absolute()
-            if path.suffix.lower() == ".jroi":
+            if path.suffix.lower() in {".jroi", ".jref"}:
                 from jdll_roi import annotation_source
 
                 path = annotation_source(path)
             if path not in files:
-                file_hash = hashlib.sha256()
-                with path.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        file_hash.update(chunk)
-                files[path] = file_hash.hexdigest()
-            digest.update(json.dumps([os.path.relpath(path, root).replace(os.sep, "/"), files[path]]).encode())
+                files[path] = original_digest(path)
+            digest.update(json.dumps([source_name(path, root), files[path]]).encode())
         digest.update(json.dumps(region).encode())
     return digest.hexdigest()
 
 
 def train_dense(trainer, config, **options):
     config = dict(config)
+    if config.get("data_cache_mb", "auto") == "auto":
+        config["data_cache_mb"] = paired_cache_mb(source_pairs(config["dataset_path"]))
+    from jdll_unet.callbacks import CallbackDispatcher
+    status = CallbackDispatcher(options.get("task", options.get("callback")))
     run = TrainingRun(config.get("model_dir") or config["output_dir"], int(config["epochs"]),
-                      config.get("base_model"), config.pop("_jdll_legacy", None))
+                      config.get("base_model"), config.pop("_jdll_legacy", None),
+                      report=lambda message: status.emit("message", message=message))
+    import sys
+    run.window_planner = sys.modules.get("annotation_windows")
     run.source_root = Path(config.pop("_jdll_source_root", config["dataset_path"])).absolute()
     run.spatial_source = config.pop("_jdll_spatial_source", None)
     run.info["dataset"] = str(run.source_root)
@@ -400,5 +491,14 @@ def train_dense(trainer, config, **options):
     except BaseException as error:
         run.finish("cancelled" if "cancel" in type(error).__name__.lower() else "failed")
         raise
+    finally:
+        import sys
+        if "jdll_roi" in sys.modules:
+            sys.modules["jdll_roi"].open_index.cache_clear()
+            # A cancelled trainer can leave loader/callback cycles alive until
+            # the next collection. Release their file mappings before Java
+            # reclaims this job's indices on Windows.
+            import gc
+            gc.collect()
     run.finish("cancelled" if result.get("cancelled") else "complete")
     return result

@@ -64,8 +64,8 @@ public class TrainingSplitTest {
         train = new ArrayList<>(originals);
         val.clear();
         assign(new TrainingSplit(tmp.getRoot(),tmp.newFolder("background"),parent.toString(),null),train,val);
-        assertTrue(val.contains(survivor));
-        assertEquals(2,val.size());
+        assertTrue(train.contains(survivor));
+        assertEquals(1,val.size());
         assertTrue(val.stream().anyMatch(f -> f.length() > 0));
         assertTrue(Collections.disjoint(train,val));
     }
