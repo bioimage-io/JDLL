@@ -1,0 +1,16 @@
+variant,peakHeapPoolsBytes
+F-greedy,11317376
+A-greedy,11369720
+A-swap,11385184
+E-greedy,11252200
+E-swap,11424456
+B-greedy,11433960
+B-swap,11469936
+C-greedy,11617744
+C-swap,11620160
+D-greedy,11491856
+D-swap,11642688
+K-greedy,11376616
+K-swap,11471576
+H-greedy,11418304
+H-swap,11801392
