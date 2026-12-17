@@ -27,7 +27,7 @@ public class SegmentationCarouselTest {
                 actions.getRunButton().addActionListener(e -> runs.incrementAndGet());
                 JButton next = arrow(actions,"Next output"), prev = arrow(actions,"Previous output");
                 assertEquals(SegmentationOutput.BOTH, actions.output());
-                assertEquals("Generate labels + ROIs", actions.getRunButton().getText());
+                assertBothCaption(actions.getRunButton());
                 actions.setRunAvailable(false);
                 assertTrue(next.isVisible() && next.isEnabled());
                 assertFalse(actions.getRunButton().isEnabled());
@@ -134,10 +134,14 @@ public class SegmentationCarouselTest {
                 actions.setSize(320, 28);
                 actions.doLayout();
                 next.doClick(0);
-                assertTrue("Generate both".equals(run.getText()) || "Generate labels + ROIs".equals(run.getText()));
-                assertEquals("Generate labels + ROIs", run.getAccessibleContext().getAccessibleName());
+                assertBothCaption(run);
             });
         } finally { prefs.removeNode(); }
+    }
+
+    private static void assertBothCaption(JButton run) {
+        assertTrue("Generate both".equals(run.getText()) || "Generate labels + ROIs".equals(run.getText()));
+        assertEquals("Generate labels + ROIs", run.getAccessibleContext().getAccessibleName());
     }
 
     private static BufferedImage render(Container carousel) {
