@@ -29,8 +29,6 @@ jobs:
       - name: Execute the build
         run: .github/build.sh
         env:
-          # TODO: Remove this one-off bypass after publishing the snapshot.
-          BUILD_ARGS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[fast-snapshot]') && '-DskipTests' || '' }}
           GPG_KEY_NAME: ${{ secrets.GPG_KEY_NAME }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           MAVEN_USER: ${{ secrets.MAVEN_USER }}
